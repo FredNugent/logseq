@@ -22,6 +22,7 @@ shared_editor() {
 
 native() {
   xvfb-run -a -s '-screen 0 1440x1000x24' node --test ocaml-e2e/_build/default/native/test_native/native/test_shared_editor_native.js
+  xvfb-run -a -s '-screen 0 1440x1000x24' node --test ocaml-e2e/native/test_asset_export.cjs
 }
 
 native_ui() {
