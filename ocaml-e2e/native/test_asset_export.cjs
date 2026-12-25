@@ -58,8 +58,9 @@ test('selected files export under their titles from the Asset page and a tag pag
     !(await nodes({ kind: 'button', label: 'Export files' })).length);
 
   const task = await query('[:find ?t . :where [?t :db/ident :logseq.class/Task]]');
+  const targets = await query('[:find [?u ...] :in $ [?b ...] :where [?b :block/uuid ?u]]', reports);
   await invoke('apply-outliner-ops',
-    [[kw('batch-set-property'), [reports, kw('block/tags'), task, { map: [[kw('entity-id?'), true]] }]]],
+    [[kw('batch-set-property'), [targets, kw('block/tags'), task, { map: [[kw('entity-id?'), true]] }]]],
     { map: [[kw('outliner-op'), kw('batch-set-property')]] });
   await open('logseq.class/Task');
   await exportReports();
