@@ -31,6 +31,8 @@ let save ~repo files =
          | None -> collect entries (missing + 1) rest) in
   let* entries, missing = collect [] 0 files in
   if entries <> [] then
-    Ui_services.files_download_binary ~filename:"files.zip" ~mime:"application/zip"
-      (Zip.build entries);
+    (* Not [files_download_binary]: its save dialog can be cancelled without
+       notice, and the caller reports the files as exported. *)
+    Web_dom.download_blob ~filename:"files.zip" ~mime:"application/zip"
+      (Web_dom.binary_to_u8 (Zip.build entries));
   Js.Promise.resolve (Saved { saved = List.length entries; missing })
