@@ -1314,20 +1314,32 @@ let () =
     Fixtures.with_page_open (fun env ->
       let* () = Fixtures.new_logseq_page env in
       let* () = Block.new_block env "Assets" in
+      let () = Js.log "[export-step] upload 1" in
       let* _ = upload_asset_file env "Export first" "txt" "text/plain" "first" in
+      let () = Js.log "[export-step] upload 2" in
       let* _ = upload_asset_file env "Export second" "txt" "text/plain" "second" in
+      let () = Js.log "[export-step] upload 3" in
       let* _ = upload_asset_file env "Not selected" "txt" "text/plain" "other" in
       let* () = Util.double_esc env in
+      let () = Js.log "[export-step] goto" in
       let* _ = goto_asset_tag_page env in
       let choose title =
         let row = has_text env title ".ls-view-body .ls-table-row" in
         let* () = Playwright.hover row in
         Pw.click_l (Playwright.locator_locator row "[aria-label='Select row']") in
+      let () = Js.log "[export-step] choose 1" in
       let* () = choose "Export first" in
+      let () = Js.log "[export-step] choose 2" in
       let* () = choose "Export second" in
+      let () = Js.log "[export-step] bar" in
+      let* _ = E2e_assert.is_visible env ".table-action-bar" in
+      let* (html : string) = Pw.eval_js env "(() => document.querySelector('.table-action-bar')?.outerHTML || 'no bar')()" in
+      Js.log ("[export-bar] " ^ html);
       let download = Playwright.wait_for_event (Env.page env) "download" in
       let* () = Pw.click env ".table-action-bar button[aria-label='Export files']" in
+      let () = Js.log "[export-step] clicked" in
       let* (file : Playwright.download) = download in
+      let () = Js.log "[export-step] downloaded" in
       let* path = Playwright.download_path file in
       let (entries : string) =
         Node.Child_process.execSync (Printf.sprintf "unzip -Z1 %s" path)
@@ -1338,6 +1350,7 @@ let () =
         String.starts_with ~prefix:title name && Filename.check_suffix name ".txt") names in
       Fest.equal (List.length names, exported "Export first", exported "Export second")
         (2, true, true) Fest.expect;
+      let () = Js.log "[export-step] checked names" in
       let* _ = E2e_assert.is_hidden env ".table-action-bar" in
       Fixtures.validate_graph env))
 

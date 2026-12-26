@@ -11,6 +11,7 @@ browser() {
   local failed=0
   timeout 5m node --test "$tests/test_undo_redo.js" || failed=1
   node --test --test-name-pattern fast-enter-creates-and-continues-numbered-lists "$tests/test_editor_basic.js" || failed=1
+  E2E_DEBUG_ERRORS=1 node --test --test-name-pattern asset-table-exports-selected-files "$tests/test_view_basic.js" || failed=1
   node --test --test-name-pattern="$page_tests" "$tests/test_shared_editor_basic.js" || failed=1
   return "$failed"
 }
