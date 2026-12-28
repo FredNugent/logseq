@@ -7268,7 +7268,7 @@ let run_views ~registry ~profile ~finish =
   check "The retired property shortcut has no catalog entry or default binding"
     (not (List.mem "editor/jump" catalog_ids)
      && not (Keymap_data.Command_map.mem "editor/jump" Keymap_data.default_shortcuts));
-  eqi "Keymap All filter matches the catalog count" 117
+  eqi "Keymap All filter matches the catalog count" 118
     (Keymap_data.count Keymap_data.All);
   let chord_binding id =
     match Keymap_data.default_shortcut id with
@@ -9023,7 +9023,7 @@ let run_views ~registry ~profile ~finish =
   check "a disabled override counts as custom rather than unset"
     (Keymap_data.count Keymap_data.Custom = 1
      && Keymap_data.count Keymap_data.Disabled = 5
-     && Keymap_data.count Keymap_data.Unset = 9);
+     && Keymap_data.count Keymap_data.Unset = 10);
   Ui_services.storage_remove "ls-shortcuts";
   refresh_bindings ();
   check "shortcut ownership excludes mutually exclusive navigation and popup contexts"

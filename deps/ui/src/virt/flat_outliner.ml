@@ -495,6 +495,14 @@ let block_row ~setup ~state ~library ~threading ~active_chain ~source : t =
       ~inherited_query:(reactive (fun row ->
         List.find_map (fun ancestor -> Tree.query_owner ancestor.P.ancestor_block)
           (block_of_row row).ancestors) source)
+      ~inherited_long_form:(reactive (fun row projection ->
+        let row = block_of_row row in
+        let page_long_form = match P.row_for_key projection row.header_key with
+          | Some (P.Header section) -> section.page.Model.page_long_form
+          | _ -> false in
+        page_long_form
+        || List.exists (fun ancestor -> ancestor.P.ancestor_block.Model.block_long_form)
+             row.ancestors) source state.Outline_viewport_state.projection)
       ~source:block_source in
   let route = (Signal.get state.Outline_viewport_state.model).Model.route in
   let projection = state.Outline_viewport_state.projection in

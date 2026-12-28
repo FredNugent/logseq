@@ -37,6 +37,7 @@ type block = {
   block_tags : string list;
   block_display_type : string option;
   block_order_list : string option;
+  block_long_form : bool;
   block_order_index : int option;
   block_order_marker : string option;
   block_order : string option;
@@ -137,6 +138,7 @@ type page = {
   page_db_collapsable : bool;
   page_recycled : bool;
   page_can_restore : bool;
+  page_long_form : bool;
 }
 val navigation_title : page -> string
 val page_node_icon : page -> Node_icon.t option
