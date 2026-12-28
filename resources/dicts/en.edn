@@ -1293,6 +1293,7 @@
  :page/unfavorite "Unfavorite page"
  :page/unknown "Unknown page"
  :page/updated-at "Updated At"
+ :page/word-count "{1} words"
 
  :page.convert/block-parent-not-page "Can't convert this block to page since its parent is not a page."
  :page.convert/cant-be-block "Page \"{1}\" cannot be converted to a block."

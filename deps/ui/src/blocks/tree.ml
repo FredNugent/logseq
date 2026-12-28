@@ -364,6 +364,13 @@ let children_container ~scope ~persist ~library uuid
 let heading_attrs (b : Model.block) =
   Option.map (fun n -> [ "data-has-heading", string_of_int n ]) (block_heading_lvl b)
 
+(* data-long-form lets block.css set long-form paragraphs like a book page. *)
+let long_form_attrs ~long_form (b : Model.block) =
+  match heading_attrs b, long_form with
+  | attrs, false -> attrs
+  | Some attrs, true -> Some (("data-long-form", "true") :: attrs)
+  | None, true -> Some [ "data-long-form", "true" ]
+
 (* -- control wrap: collapse arrow + bullet -- *)
 
 let icon_el uuid icon : t =
@@ -1455,6 +1462,8 @@ and row_main ~row_hover ?page_title ?extras ?inherited_query ?(wide_order_gutter
             uuid ]
   in
   (* data-has-heading feeds block.css selectors — rides ~data_attrs *)
+  (* long-form paragraphs get space between them, like a page *)
+  (if long_form then Ui_components.with_props [Ui_components.Prop.padding_bottom 10] else Fun.id)
   (row ~key:("main-" ^ key)
       ~style_class:"block-main-container" ~gap:4 ~min_height:24
         ?on_pointer_enter:(Option.map (fun hover -> fun _ ->
@@ -1463,7 +1472,7 @@ and row_main ~row_hover ?page_title ?extras ?inherited_query ?(wide_order_gutter
         ?on_pointer_leave:(Option.map (fun hover -> fun _ ->
           Signal.set hover false;
           Runtime.flush ()) row_hover)
-        ?data_attrs:(heading_attrs b)
+        ?data_attrs:(long_form_attrs ~long_form b)
         [ control_wrap ?hover:row_hover ~editing ?threading ?active_chain ~wide_order_gutter
             ~flat ~depth ~long_form ~scope ~collapse_scope:scope ~library uuid b
         ; column ~key:("col-" ^ key) ~grow:1. ~min_width:0
