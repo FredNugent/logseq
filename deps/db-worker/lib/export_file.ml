@@ -707,9 +707,18 @@ and tree_to_file_content db (root : entity) ~(opts : tree_opts) ~(ctx : context)
     : string =
   let level = Option.value opts.init_level ~default:1 in
   (* cljs (remove nil?) — keeps "" and whitespace lines *)
-  node_to_lines ~prose:(inside_long_form root) db root level ~opts ~ctx
-    ~ancestors:Db_reference.IdSet.empty
-  |> String.concat "\n"
+  let lines =
+    node_to_lines ~prose:(inside_long_form root) db root level ~opts ~ctx
+      ~ancestors:Db_reference.IdSet.empty
+  in
+  (* A long-form paragraph carries its separating blank line in front;
+     the first one has nothing to separate from. *)
+  let lines = match lines with
+    | first :: rest when String.length first > 0 && first.[0] = '\n' ->
+        String.sub first 1 (String.length first - 1) :: rest
+    | lines -> lines
+  in
+  String.concat "\n" lines
 
 (* block->content — entity's subtree rendered as markdown. *)
 and block_to_content db ~block_uuid ~(opts : tree_opts) ~(ctx : context) : string =

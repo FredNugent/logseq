@@ -6049,6 +6049,42 @@ let test_worker_export_long_form_as_paragraphs () =
     (Ns_util.str_contains page "\n\nFirst paragraph.\n\nNested paragraph.\n\nSecond paragraph.");
   check "no long-form paragraph is a list item"
     (not (Ns_util.str_contains page "- First") && not (Ns_util.str_contains page "- Nested"));
+  List.iter (fun style ->
+      let out =
+        Worker_export.export_blocks_as_format (db_of conn)
+          (Uuid "11111111-2222-3333-4444-555555555555")
+          Worker_export.Format_markdown
+          (Map [ Keyword "indent-style", String style
+               ; Keyword "remove-options", List []
+               ; Keyword "other-options", Map [ Keyword "keep-only-level<=N", Int64 5L ] ])
+          (Map [])
+      in
+      if Sys.getenv_opt "SHOW_EXPORT" <> None then prerr_endline (style ^ "<<" ^ out ^ ">>");
+      check ("export with " ^ style ^ " keeps the paragraphs")
+        (Ns_util.str_contains out "Second paragraph."))
+    [ "dashes"; "spaces"; "no-indent" ];
+  (* A page holding only long-form text still exports at every depth. *)
+  let only = Sqlite_export.create_conn () in
+  ignore
+    (Datascript.transact_conn_string only
+       "[{:db/id -1 :block/title \"Prose\" :block/name \"prose\" :block/uuid #uuid \"61111111-2222-3333-4444-555555555555\" :logseq.property/long-form? true}
+         {:db/id -2 :block/title \"Only paragraph.\" :block/uuid #uuid \"71111111-2222-3333-4444-555555555555\" :block/page -1 :block/parent -1 :block/order \"a\"}]");
+  List.iter (fun (style, depth) ->
+      let other = match depth with
+        | Some n -> [ (Datascript.Keyword "keep-only-level<=N", Datascript.Int64 n) ]
+        | None -> [] in
+      let out =
+        Worker_export.export_blocks_as_format (db_of only)
+          (Uuid "61111111-2222-3333-4444-555555555555")
+          Worker_export.Format_markdown
+          (Map [ Keyword "indent-style", String style
+               ; Keyword "other-options", Map other ])
+          (Map [])
+      in
+      if Sys.getenv_opt "SHOW_EXPORT" <> None then prerr_endline (style ^ "<<" ^ out ^ ">>");
+      check ("prose-only page exports with " ^ style)
+        (Ns_util.str_contains out "Only paragraph."))
+    [ "dashes", None; "spaces", None; "spaces", Some 5L; "no-indent", Some 1L ];
   check "exporting a block inside long-form text stays a paragraph"
     (not (Ns_util.str_contains (export "41111111-2222-3333-4444-555555555555") "-"))
 
