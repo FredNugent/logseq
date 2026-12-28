@@ -649,11 +649,33 @@ and export_occurrence (host : entity) (opts : tree_opts) ancestors =
   let ancestors = Db_reference.IdSet.add host.id (Db_reference.IdSet.add e.id ancestors) in
   e, opts, descendants, ancestors
 
-and node_to_lines db host level ~(opts : tree_opts) ~(ctx : context) ~ancestors : string list =
+(* Long-form prose exports as plain paragraphs: no dash, no indent, no
+   properties, and a blank line before each paragraph, so Markdown readers
+   and word processors see ordinary paragraphs. Long-form applies to a
+   block marked long-form, everything under it, and every block of a page
+   marked long-form. *)
+and is_long_form (e : entity) = Ldb.value e "logseq.property/long-form?" = Some (Bool true)
+
+and inside_long_form (e : entity) =
+  let rec up depth e =
+    depth < 256
+    && (match Ldb.ref_ent e "block/parent" with
+        | Some parent -> is_long_form parent || up (depth + 1) parent
+        | None -> false)
+  in
+  up 0 e
+
+and prose_paragraph db (e : entity) level ~(opts : tree_opts) (ctx : context) =
+  "\n" ^ Unicode.trim (logical_block_content db e level ~opts ctx)
+
+and node_to_lines ?(prose = false) db host level ~(opts : tree_opts) ~(ctx : context) ~ancestors
+    : string list =
   let e, opts, children, ancestors = export_occurrence host opts ancestors in
   let page = is_page_node e in
+  let prose = prose || is_long_form e in
   let content =
-    if page && not opts.link && opts.include_page_properties then
+    if prose && not page then Some (prose_paragraph db e level ~opts ctx)
+    else if page && not opts.link && opts.include_page_properties then
       (if opts.include_properties then block_properties_content db ~ancestors e 0 ~opts ctx
        else None)
     else if page && not opts.link then None
@@ -678,14 +700,15 @@ and node_to_lines db host level ~(opts : tree_opts) ~(ctx : context) ~ancestors 
   (match content with Some c -> [ c ] | None -> [])
   @ List.concat_map
       (fun c ->
-         node_to_lines db c (level + 1) ~opts:child_opts ~ctx ~ancestors)
+         node_to_lines ~prose db c (level + 1) ~opts:child_opts ~ctx ~ancestors)
       children
 
 and tree_to_file_content db (root : entity) ~(opts : tree_opts) ~(ctx : context)
     : string =
   let level = Option.value opts.init_level ~default:1 in
   (* cljs (remove nil?) — keeps "" and whitespace lines *)
-  node_to_lines db root level ~opts ~ctx ~ancestors:Db_reference.IdSet.empty
+  node_to_lines ~prose:(inside_long_form root) db root level ~opts ~ctx
+    ~ancestors:Db_reference.IdSet.empty
   |> String.concat "\n"
 
 (* block->content — entity's subtree rendered as markdown. *)

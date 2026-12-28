@@ -6021,6 +6021,37 @@ let test_worker_export_replaces_block_refs () =
        true
      with _ -> false)
 
+(* Long-form text exports as plain paragraphs separated by blank lines;
+   ordinary blocks stay a dash list. *)
+let test_worker_export_long_form_as_paragraphs () =
+  let conn = Sqlite_export.create_conn () in
+  ignore
+    (Datascript.transact_conn_string conn
+       "[{:db/id -1 :block/title \"Scene\" :block/name \"scene\" :block/uuid #uuid \"11111111-2222-3333-4444-555555555555\"}
+         {:db/id -2 :block/title \"Outline note\" :block/uuid #uuid \"21111111-2222-3333-4444-555555555555\" :block/page -1 :block/parent -1 :block/order \"a\"}
+         {:db/id -3 :block/title \"First paragraph.\" :block/uuid #uuid \"31111111-2222-3333-4444-555555555555\" :block/page -1 :block/parent -1 :block/order \"b\" :logseq.property/long-form? true}
+         {:db/id -4 :block/title \"Nested paragraph.\" :block/uuid #uuid \"41111111-2222-3333-4444-555555555555\" :block/page -1 :block/parent -3 :block/order \"a\"}
+         {:db/id -5 :block/title \"Second paragraph.\" :block/uuid #uuid \"51111111-2222-3333-4444-555555555555\" :block/page -1 :block/parent -1 :block/order \"c\" :logseq.property/long-form? true}]");
+  let export uuid =
+    Worker_export.export_blocks_as_format (db_of conn) (Uuid uuid)
+      Worker_export.Format_markdown
+      (Map [ Keyword "remove-options", List [ Keyword "property" ] ])
+      (Map [])
+  in
+  let page = export "11111111-2222-3333-4444-555555555555" in
+  (* The exporter ends paragraph lines with Markdown's two-space break;
+     whitespace-only lines are still blank lines to Markdown readers. *)
+  let page =
+    String.concat "\n"
+      (List.map (fun l -> Unicode.trim l) (String.split_on_char '\n' page)) in
+  check "outline blocks keep their dash" (Ns_util.str_contains page "- Outline note");
+  check "long-form paragraphs lose the dash and indent"
+    (Ns_util.str_contains page "\n\nFirst paragraph.\n\nNested paragraph.\n\nSecond paragraph.");
+  check "no long-form paragraph is a list item"
+    (not (Ns_util.str_contains page "- First") && not (Ns_util.str_contains page "- Nested"));
+  check "exporting a block inside long-form text stays a paragraph"
+    (not (Ns_util.str_contains (export "41111111-2222-3333-4444-555555555555") "-"))
+
 let test_worker_export_image_asset_markdown () =
   let conn = Sqlite_export.create_conn () in
   let asset_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" in
@@ -6634,6 +6665,8 @@ let cases =
       test_structured_markup_export_contract
   ; Alcotest.test_case "worker-export-replaces-block-refs-with-worker-db-test" `Quick
       test_worker_export_replaces_block_refs
+  ; Alcotest.test_case "worker-export-long-form-as-paragraphs" `Quick
+      test_worker_export_long_form_as_paragraphs
   ; Alcotest.test_case "worker-export-image-asset-markdown-test" `Quick
       test_worker_export_image_asset_markdown
   ; Alcotest.test_case "epoch-ms-value-of-transit-stays-numeric-test" `Quick
