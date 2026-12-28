@@ -6085,6 +6085,29 @@ let test_worker_export_long_form_as_paragraphs () =
       check ("prose-only page exports with " ^ style)
         (Ns_util.str_contains out "Only paragraph."))
     [ "dashes", None; "spaces", None; "spaces", Some 5L; "no-indent", Some 1L ];
+  (* An outline page with nested blocks and markup still exports with no
+     indentation and a depth limit. *)
+  let outline = Sqlite_export.create_conn () in
+  ignore
+    (Datascript.transact_conn_string outline
+       "[{:db/id -1 :block/title \"Think\" :block/name \"think\" :block/uuid #uuid \"81111111-2222-3333-4444-555555555555\"}
+         {:db/id -2 :block/title \"Lists\" :block/uuid #uuid \"91111111-2222-3333-4444-555555555555\" :block/page -1 :block/parent -1 :block/order \"a\"}
+         {:db/id -3 :block/title \"**Pew Research Center:** polling.<!---->\" :block/uuid #uuid \"a1111111-2222-3333-4444-555555555555\" :block/page -1 :block/parent -2 :block/order \"a\"}]");
+  List.iter (fun (style, depth) ->
+      let other = match depth with
+        | Some n -> [ (Datascript.Keyword "keep-only-level<=N", Datascript.Int64 n) ]
+        | None -> [] in
+      let out =
+        Worker_export.export_blocks_as_format (db_of outline)
+          (Uuid "81111111-2222-3333-4444-555555555555")
+          Worker_export.Format_markdown
+          (Map [ Keyword "indent-style", String style
+               ; Keyword "other-options", Map other ])
+          (Map [])
+      in
+      prerr_endline ("OUTLINE " ^ style ^ "<<" ^ out ^ ">>");
+      check ("outline page exports with " ^ style) (Ns_util.str_contains out "Pew"))
+    [ "no-indent", Some 5L; "dashes", Some 5L ];
   check "exporting a block inside long-form text stays a paragraph"
     (not (Ns_util.str_contains (export "41111111-2222-3333-4444-555555555555") "-"))
 
