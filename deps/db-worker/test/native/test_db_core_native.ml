@@ -6105,9 +6105,45 @@ let test_worker_export_long_form_as_paragraphs () =
                ; Keyword "other-options", Map other ])
           (Map [])
       in
-      prerr_endline ("OUTLINE " ^ style ^ "<<" ^ out ^ ">>");
+      if Sys.getenv_opt "SHOW_EXPORT" <> None then prerr_endline ("OUTLINE " ^ style ^ "<<" ^ out ^ ">>");
       check ("outline page exports with " ^ style) (Ns_util.str_contains out "Pew"))
     [ "no-indent", Some 5L; "dashes", Some 5L ];
+  (* Max depth leaves out deeper outline blocks but keeps every long-form
+     paragraph, even one that follows a left-out block. *)
+  let depth_one style =
+    Worker_export.export_blocks_as_format (db_of conn)
+      (Uuid "11111111-2222-3333-4444-555555555555")
+      Worker_export.Format_markdown
+      (Map [ Keyword "indent-style", String style
+           ; Keyword "other-options", Map [ Keyword "keep-only-level<=N", Int64 1L ] ])
+      (Map [])
+  in
+  List.iter (fun style ->
+      let out = depth_one style in
+      check ("depth 1 with " ^ style ^ " keeps the top-level outline block")
+        (Ns_util.str_contains out "Outline note");
+      check ("depth 1 with " ^ style ^ " keeps long-form paragraphs, nested ones too")
+        (Ns_util.str_contains out "First paragraph."
+         && Ns_util.str_contains out "Nested paragraph."
+         && Ns_util.str_contains out "Second paragraph."))
+    [ "dashes"; "spaces"; "no-indent" ];
+  let mixed = Sqlite_export.create_conn () in
+  ignore
+    (Datascript.transact_conn_string mixed
+       "[{:db/id -1 :block/title \"Mixed\" :block/name \"mixed\" :block/uuid #uuid \"b1111111-2222-3333-4444-555555555555\"}
+         {:db/id -2 :block/title \"Top\" :block/uuid #uuid \"b2111111-2222-3333-4444-555555555555\" :block/page -1 :block/parent -1 :block/order \"a\"}
+         {:db/id -3 :block/title \"Deep\" :block/uuid #uuid \"b3111111-2222-3333-4444-555555555555\" :block/page -1 :block/parent -2 :block/order \"a\"}
+         {:db/id -4 :block/title \"Prose after deep.\" :block/uuid #uuid \"b4111111-2222-3333-4444-555555555555\" :block/page -1 :block/parent -1 :block/order \"b\" :logseq.property/long-form? true}]");
+  let out =
+    Worker_export.export_blocks_as_format (db_of mixed)
+      (Uuid "b1111111-2222-3333-4444-555555555555")
+      Worker_export.Format_markdown
+      (Map [ Keyword "indent-style", String "dashes"
+           ; Keyword "other-options", Map [ Keyword "keep-only-level<=N", Int64 1L ] ])
+      (Map [])
+  in
+  check "depth 1 leaves out a level-2 outline block" (not (Ns_util.str_contains out "Deep"));
+  check "a paragraph after a left-out block stays" (Ns_util.str_contains out "Prose after deep.");
   check "exporting a block inside long-form text stays a paragraph"
     (not (Ns_util.str_contains (export "41111111-2222-3333-4444-555555555555") "-"))
 

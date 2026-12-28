@@ -33,7 +33,11 @@ type tree_opts =
   ; include_page_properties : bool
   ; open_blocks_only : bool
   ; heading_to_list : bool
-  ; include_properties : bool }
+  ; include_properties : bool
+  ; max_level : int option
+    (* Markdown "Max depth": outline blocks below this level are left out.
+       Long-form paragraphs are flat text, so they always stay. *)
+  }
 
 let default_tree_opts =
   { init_level = None
@@ -41,7 +45,8 @@ let default_tree_opts =
   ; include_page_properties = false
   ; open_blocks_only = false
   ; heading_to_list = false
-  ; include_properties = true }
+  ; include_properties = true
+  ; max_level = None }
 
 (* Logical export tree used by structured formats. Markdown export remains a
    serialization of this tree, but OPML/HTML must not recover the tree by
@@ -673,6 +678,9 @@ and node_to_lines ?(prose = false) db host level ~(opts : tree_opts) ~(ctx : con
   let e, opts, children, ancestors = export_occurrence host opts ancestors in
   let page = is_page_node e in
   let prose = prose || is_long_form e in
+  match opts.max_level with
+  | Some n when level > n && not (prose || page) -> []
+  | _ ->
   let content =
     if prose && not page then Some (prose_paragraph db e level ~opts ctx)
     else if page && not opts.link && opts.include_page_properties then
@@ -695,6 +703,7 @@ and node_to_lines ?(prose = false) db host level ~(opts : tree_opts) ~(ctx : con
     ; open_blocks_only = opts.open_blocks_only
     ; heading_to_list = false
     ; include_properties = opts.include_properties
+    ; max_level = opts.max_level
     }
   in
   (match content with Some c -> [ c ] | None -> [])
@@ -706,6 +715,12 @@ and node_to_lines ?(prose = false) db host level ~(opts : tree_opts) ~(ctx : con
 and tree_to_file_content db (root : entity) ~(opts : tree_opts) ~(ctx : context)
     : string =
   let level = Option.value opts.init_level ~default:1 in
+  (* Max depth counts from the first exported row: a page's own row is not
+     exported, so its children are depth 1 whatever level they print at. *)
+  let opts =
+    let first_row = if is_page_node root && not opts.link then level + 1 else level in
+    { opts with max_level = Option.map (fun n -> n + first_row - 1) opts.max_level }
+  in
   (* cljs (remove nil?) — keeps "" and whitespace lines *)
   let lines =
     node_to_lines ~prose:(inside_long_form root) db root level ~opts ~ctx
@@ -757,6 +772,7 @@ let rec structured_node db host level ~(opts : tree_opts) ~(ctx : context) ~ance
     ; open_blocks_only = opts.open_blocks_only
     ; heading_to_list = false
     ; include_properties = opts.include_properties
+    ; max_level = opts.max_level
     }
   in
   { export_content
@@ -795,6 +811,7 @@ and structured_property_value_node db property (v : value) level
         ; open_blocks_only = opts.open_blocks_only
         ; heading_to_list = false
         ; include_properties = opts.include_properties
+        ; max_level = opts.max_level
         }
       in
       let children =
