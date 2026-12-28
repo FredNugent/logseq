@@ -1931,6 +1931,7 @@
  :settings.editor/preferred-pasting-file-hint "启用后，从互联网粘贴图片将自动下载并保存到本地"
  :settings.editor/show-brackets "显示括号 [[]]"
  :settings.editor/show-full-blocks "显示块引用的所有行"
+ :settings.editor/show-long-form-bullets "在长文中显示项目符号"
  :settings.editor/show-task-history "显示任务历史"
  :settings.editor/show-task-history-desc "开启后可能会影响页面打开速度。"
  :settings.editor/spell-checker "单词拼写检查"

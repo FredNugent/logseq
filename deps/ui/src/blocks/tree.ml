@@ -457,6 +457,10 @@ let private_tag_ident (ident : string) : bool =
 
 (* cljs block-control-icon-size: heading chrome sizes differ, collapsed
    bullets shrink *)
+(* Long-form text hides its bullets unless the graph config shows them. *)
+let hide_long_form_bullet long_form =
+  long_form && not (Settings_state.config_bool "ui/show-long-form-bullets?" ~default:false)
+
 let control_wrap ?on_toggle ?siblings ?hover ?editing ?threading ?active_chain
     ?(wide_order_gutter = false) ?(flat = false) ?(depth = 0) ?(long_form = false)
     ~scope ~collapse_scope ~library uuid
@@ -672,7 +676,7 @@ let control_wrap ?on_toggle ?siblings ?hover ?editing ?threading ?active_chain
     Ui_parts.string_prop Lui_protocol.StyleClass
                 ~value:(reactive (fun collapsed _ ->
                   bullet_cls ^ if collapsed then " bullet-closed"
-                  else if long_form || Settings_state.document_mode () then " hide-inner-bullet"
+                  else if hide_long_form_bullet long_form || Settings_state.document_mode () then " hide-inner-bullet"
                   else "") cs (Settings_state.signal ()))
                 (Ui_components.with_props
                   (if order_list then [] else
@@ -763,7 +767,7 @@ let control_wrap ?on_toggle ?siblings ?hover ?editing ?threading ?active_chain
     else
       let hovered = Signal.value (Lazy.force hover) in
       let opacity collapsed hovered empty =
-        if not (hovered || collapsed) && (empty || long_form || Settings_state.document_mode ())
+        if not (hovered || collapsed) && (empty || hide_long_form_bullet long_form || Settings_state.document_mode ())
         then 0. else 1.
       in
       Ui_parts.float_prop Lui_protocol.Opacity
@@ -1378,6 +1382,7 @@ let rec block_row
 and row_main ~row_hover ?page_title ?extras ?inherited_query ?(wide_order_gutter = false)
     ?(flat = false) ?(depth = 0) ?(long_form = false) ~editable ~library ?threading ?active_chain scope (b : Model.block) : t =
  Lui_elements.scoped (fun ctx ->
+  let long_form = long_form || b.block_long_form in
   let uuid = Option.value b.block_uuid ~default:"" in
   let editing = S.editing_occurrence ctx ~scope uuid in
   let mirror = S.mirror_occurrence ctx ~scope uuid in
