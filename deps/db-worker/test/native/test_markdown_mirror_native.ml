@@ -380,7 +380,18 @@ let test_normalize_file_name_is_cross_platform_and_deterministic_test () =
     (MM.normalize_file_stem "e\xcc\x81" = MM.normalize_file_stem "\xc3\xa9");
   check "reserved Windows device names are rejected"
     (MM.normalize_file_stem "CON" = None
-     && MM.normalize_file_stem "lpt9" = None)
+     && MM.normalize_file_stem "lpt9" = None);
+  let long_cjk = String.concat "" (List.init 160 (fun _ -> "汉")) in
+  let capped = Option.get (MM.normalize_file_stem long_cjk) in
+  check "multibyte stems remain within the filesystem byte budget"
+    (String.length capped <= 210 && String.is_valid_utf_8 capped);
+  let fit = String.make 158 'a' ^ "😀" and split = String.make 159 'a' in
+  check "whole scalar at the UTF-16 limit"
+    (MM.normalize_file_stem fit = Some fit
+     && MM.normalize_file_stem (split ^ "😀") = Some split);
+  let existing = String.sub long_cjk 0 180 in
+  check "existing atomic mirror name is preserved"
+    (MM.normalize_file_stem existing = Some existing)
 
 (* (deftest same-title-pages-write-distinct-stable-friendly-paths-test ...) *)
 let test_same_title_pages_write_distinct_stable_friendly_paths_test () =
@@ -713,6 +724,37 @@ let test_code_block_markdown_list_lines_do_not_consume_block_db_ids_test () =
         "Code List" "pages/Code List.md"
         "- ```clojure\n  - not an outline block\n  (+ 1 2)\n  ```\n- after code")
 
+let test_status_code_block_lines_do_not_consume_ordered_block_test () =
+  with_mirror_fs (fun () ->
+      let conn =
+        conn_with_blocks
+          ~pages_and_blocks:
+            [ pb "Status Code List"
+                ~children:
+                  [ blk "- foo"
+                      ~tags:[ "logseq.class/Code-block"; "logseq.class/Task" ]
+                      ~properties:
+                        [ "logseq.property.node/display-type", Kw "code"
+                        ; "logseq.property/status",
+                          Kw "logseq.property/status.todo" ]
+                      ()
+                  ; blk "foo"
+                      ~properties:
+                        [ "logseq.property/order-list-type", Str "number" ]
+                      () ]
+                () ]
+          ~properties:
+            [ "logseq.property/order-list-type",
+              Db_test_util.{ default_property with p_type = "default" } ]
+          ~pre_txs:(status_ontology_pre_txs
+                    @ hidden_built_in_property_pre_txs)
+          ()
+      in
+      check_mirrored_content
+        "status code list lines do not consume ordered block" conn
+        "Status Code List" "pages/Status Code List.md"
+        "- TODO ```\n  - foo\n  ```\n1. foo")
+
 (* (deftest property-value-lines-do-not-render-db-id-comments-test ...) *)
 let test_property_value_lines_do_not_render_db_id_comments_test () =
   with_mirror_fs (fun () ->
@@ -896,6 +938,74 @@ let test_page_mirror_preserves_markdown_semantic_block_formatting_test () =
         "Formats" "pages/Formats.md"
         "- ## Heading block\n- > quote line 1\n  > quote line 2\n- ```clojure\n  (println \"hi\")\n  (+ 1 2)\n  ```")
 
+let test_page_mirror_retains_unencoded_backlog_status_property_test () =
+  with_mirror_fs (fun () ->
+      let conn =
+        conn_with_blocks
+          ~pages_and_blocks:
+            [ pb "Backlog Tasks"
+                ~children:
+                  [ blk "backlog task" ~tags:[ "logseq.class/Task" ]
+                      ~properties:
+                        [ "logseq.property/status",
+                          Kw "logseq.property/status.backlog" ]
+                      () ]
+                () ]
+          ~pre_txs:
+            (status_closed_value_decl "logseq.property/status.backlog" "Backlog"
+             :: status_ontology_pre_txs)
+          ()
+      in
+      let db = db_of conn in
+      let page = page_by_title db "Backlog Tasks" in
+      ignore (mirror_page db page ());
+      let content =
+        Option.value ~default:""
+          (read_file_opt (page_path "pages/Backlog Tasks.md"))
+      in
+      check "backlog task does not emit a lossy marker"
+        (not (contains_sub content "- BACKLOG"));
+      check "unencoded backlog status remains a mirror property"
+        (contains_sub content "* Status:: Backlog"))
+
+let test_page_mirror_keeps_tags_outside_code_and_math_fences_test () =
+  with_mirror_fs (fun () ->
+      let conn =
+        conn_with_blocks
+          ~pages_and_blocks:
+            [ pb "Tagged Fences"
+                ~children:
+                  [ blk "print(\"hi\")"
+                      ~tags:[ "logseq.class/Code-block"; "Example" ]
+                      ~properties:
+                        [ "logseq.property.node/display-type", Kw "code"
+                        ; "logseq.property.code/lang", Str "python" ]
+                      ()
+                  ; blk "x + y"
+                      ~tags:[ "Formula" ]
+                      ~properties:
+                        [ "logseq.property.node/display-type", Kw "math" ]
+                      () ]
+                () ]
+          ()
+      in
+      let db = db_of conn in
+      let page = page_by_title db "Tagged Fences" in
+      ignore (mirror_page db page ());
+      let content =
+        Option.value ~default:""
+          (read_file_opt (page_path "pages/Tagged Fences.md"))
+      in
+      check "code fence info string is not corrupted by a tag"
+        (contains_sub content "```python\n  print(\"hi\")\n  ```"
+         && not (contains_sub content "```python #Example"));
+      check "math opening fence is not corrupted by a tag"
+        (contains_sub content "$$\n  x + y\n  $$"
+         && not (contains_sub content "$$ #Formula"));
+      check "fenced block tags remain represented as properties"
+        (contains_sub content "* tags:: [[Example]]"
+         && contains_sub content "* tags:: [[Formula]]"))
+
 (* (deftest page-mirror-emits-todo-for-task-with-default-status-test ...) *)
 let test_page_mirror_emits_todo_for_task_with_default_status_test () =
   with_mirror_fs (fun () ->
@@ -939,6 +1049,27 @@ let test_page_mirror_emits_todo_for_task_with_default_status_test () =
         (Some
              (page_marker (uuid_of page) ^ "\n\n"
               ^ "- TODO default todo\n- DOING doing task\n- DONE done task\n- CANCELED canceled task")))
+
+(* A literal leading marker in the title is part of the block content. The
+   mirror must keep exactly one semantic status marker before it, not drop the
+   literal text or add another decoration while rewriting the generated line. *)
+let test_page_mirror_marker_prefixed_task_title_test () =
+  with_mirror_fs (fun () ->
+      let conn =
+        conn_with_blocks
+          ~pages_and_blocks:
+            [ pb "Tasks"
+                ~children:
+                  [ blk "TODO review" ~tags:[ "logseq.class/Task" ]
+                      ~properties:
+                        [ "logseq.property/status",
+                          Kw "logseq.property/status.todo" ]
+                      () ]
+                () ]
+          ~pre_txs:status_ontology_pre_txs ()
+      in
+      check_mirrored_content "marker-prefixed task title" conn "Tasks"
+        "pages/Tasks.md" "- TODO TODO review")
 
 (* (deftest page-mirror-skips-empty-placeholder-status-test ...) *)
 let test_page_mirror_skips_empty_placeholder_status_test () =
@@ -1017,7 +1148,7 @@ let test_page_mirror_does_not_treat_numbered_content_lines_as_blocks_test () =
       in
       check_mirrored_content "numbered content lines are not blocks" conn
         "Numbered Content" "pages/Numbered Content.md"
-        "- intro #Project\n  1. continuation\n- ``` #Snippet\n  1. code line\n  ```\n- TODO second #Next")
+        "- intro #Project\n  1. continuation\n- ```\n  1. code line\n  ```\n  * tags:: [[Snippet]]\n- TODO second #Next")
 
 (* (deftest page-mirror-renders-embedded-node-content-and-tags-test ...) *)
 let test_incremental_page_embed () =
@@ -1500,18 +1631,41 @@ let test_db_listener_transact_writes_updated_page_mirror_test () =
       Db_listener.listen_db_changes repo conn
         ~handler_keys:[ "markdown-mirror" ];
       ignore (mirror_page db page ());
-      (* cljs (ldb/transact! conn [{...}] {:outliner-op :save-block}) —
-         the deferred listener queues the mirror job; flush drains it. *)
-      ignore
-        (Db_tx.transact conn
-           ~tx_meta:[ "outliner-op", Keyword "save-block" ]
-           [ Entity
-               { db_id = Some (Entity_id block.id)
-               ; attrs = [ "block/title", One_value (String "after") ] } ]);
-      ignore (flush_repo ());
-      check_file "db-listener transact writes updated mirror"
-        (page_path "pages/Page A.md")
-        (Some (page_marker page_uuid ^ "\n\n- after")))
+      let callbacks = Queue.create () in
+      let timer () = { Native_test_hooks.cancelled = false } in
+      Native_test_hooks.install_timers
+        ~set_timeout:(fun _ callback ->
+          Queue.push callback callbacks;
+          timer ())
+        ~set_interval:(fun _ _ -> timer ());
+      Fun.protect
+        ~finally:(fun () -> Native_test_hooks.restore_timers ())
+        (fun () ->
+          let queued_job_count () =
+            match Hashtbl.find_opt MM.queued_page_jobs repo with
+            | Some (_, jobs) -> Hashtbl.length jobs
+            | None -> 0
+          in
+          (* cljs (ldb/transact! conn [{...}] {:outliner-op :save-block}) —
+             the whole mirror listener is deferred; its timer queues the
+             mirror job, then flush drains it. *)
+          ignore
+            (Db_tx.transact conn
+               ~tx_meta:[ "outliner-op", Keyword "save-block" ]
+               [ Entity
+                   { db_id = Some (Entity_id block.id)
+                   ; attrs = [ "block/title", One_value (String "after") ] } ]);
+          Alcotest.(check int) "commit does not queue mirror work" 0
+            (queued_job_count ());
+          Alcotest.(check bool) "mirror drain timer scheduled" true
+            (not (Queue.is_empty callbacks));
+          if not (Queue.is_empty callbacks) then Queue.pop callbacks ();
+          Alcotest.(check int) "timer queues mirror work" 1
+            (queued_job_count ());
+          ignore (flush_repo ());
+          check_file "db-listener transact writes updated mirror"
+            (page_path "pages/Page A.md")
+            (Some (page_marker page_uuid ^ "\n\n- after"))))
 
 (* (deftest disabling-setting-drops-queued-mirror-work-test ...) *)
 let test_disabling_setting_drops_queued_mirror_work_test () =
@@ -1589,6 +1743,168 @@ let test_rename_removes_old_mirror_path_test () =
         (page_path "pages/New Name.md")
         (Some (page_marker page_uuid ^ "\n\n- body")))
 
+let test_numbered_collision () =
+  with_mirror_fs (fun () ->
+      let first = "11111111-1111-4111-8111-111111111111"
+      and second = "22222222-2222-4222-8222-222222222222"
+      and literal = "33333333-3333-4333-8333-333333333333" in
+      let conn = conn_with_blocks ~pages_and_blocks:
+          [ pb "A/B" ~uuid:first ~children:[blk "first" ()] ()
+          ; pb "a:b" ~uuid:second ~children:[blk "second" ()] ()
+          ; pb "A_B (2)" ~uuid:literal ~children:[blk "literal" ()] () ] () in
+      let db = db_of conn in
+      MM.set_enabled repo true;
+      List.iter (fun title -> ignore (mirror_page db (page_by_title db title) ()))
+        ["A_B (2)"; "A/B"; "a:b"];
+      let check_literal () =
+        check_file "literal numbered title stays intact" (page_path "pages/A_B (2).md")
+          (Some (page_marker literal ^ "\n\n- literal"))
+      in
+      check_literal ();
+      check_file "case-folded collision skips literal title" (page_path "pages/a_b (3).md")
+        (Some (page_marker second ^ "\n\n- second"));
+      let report = Datascript.with_tx_string db
+          (Printf.sprintf "[{:db/id %d :block/title \"Elsewhere\" :block/name \"elsewhere\"}]"
+             (page_by_title db "A/B").id) in
+      ignore (Datascript.reset_conn_bang conn report.db_after);
+      ignore (handle_tx_report report ());
+      check_literal ();
+      check_file "remaining page takes the unsuffixed name" (page_path "pages/a_b.md")
+        (Some (page_marker second ^ "\n\n- second"));
+      if file_exists (page_path "pages/A_B.md") then
+        check_file "old spelling can only alias the new owner" (page_path "pages/A_B.md")
+          (Some (page_marker second ^ "\n\n- second"));
+      check "unused numbered mirror removed" (not (file_exists (page_path "pages/a_b (3).md"))))
+
+let test_renumbered_existing_mirror () =
+  with_mirror_fs (fun () ->
+      let first = "11111111-1111-4111-8111-111111111111"
+      and second = "22222222-2222-4222-8222-222222222222" in
+      let conn = conn_with_blocks ~pages_and_blocks:
+          [ pb "A/B" ~uuid:first ~children:[blk "one" ()] ()
+          ; pb "a:b" ~uuid:second ~children:[blk "two" ()] () ] () in
+      let db = db_of conn in
+      let page = page_by_title db "a:b" in
+      let previous = page_path "pages/a_b.md" in
+      let current = page_path "pages/a_b (2).md" in
+      let content = MM.render_page_content db page opts in
+      write_file previous content;
+      ignore (mirror_page db page ());
+      check_file "new path receives the existing mirror" current (Some content);
+      check "old copy of this page is removed" (not (file_exists previous));
+      let other = page_marker first ^ "\n\n- one" in
+      write_file previous other;
+      ignore (mirror_page db page ());
+      check_file "another page's mirror is preserved" previous (Some other))
+
+let test_deferred_path_transfer () =
+  with_mirror_fs (fun () ->
+      let conn = conn_with_blocks ~pages_and_blocks:
+          [ pb "Before" ~children:[blk "first" ()] ()
+          ; pb "Other" ~children:[blk "second" ()] () ] () in
+      MM.set_enabled repo true;
+      let rename title next =
+        let page = page_by_title (db_of conn) title in
+        let report = Datascript.transact_conn_string conn
+            (Printf.sprintf "[{:db/id %d :block/title %S :block/name %S}]"
+               page.id next (String.lowercase_ascii next)) in
+        ignore (handle_tx_report report ~o:{ opts with defer = true } ());
+        page.id
+      in
+      let first = rename "Before" "After" in
+      let second = rename "Other" "Before" in
+      let jobs = MM.drain_repo_jobs repo in
+      List.iter (fun id ->
+          let job = List.find (fun (job : MM.job) -> job.page_id = id) jobs in
+          ignore (run (MM.run_job job))) [second; first];
+      let db = db_of conn in
+      check_file "late cleanup preserves the latest owner" (page_path "pages/Before.md")
+        (Some (MM.render_page_content db (page_by_title db "Before") opts)))
+
+let test_case_only_rename () =
+  with_mirror_fs (fun () ->
+      let uuid = "11111111-1111-4111-8111-111111111111" in
+      let conn = conn_with_blocks ~pages_and_blocks:
+          [ pb "Example" ~uuid ~children:[blk "text" ()] () ] () in
+      let db = db_of conn in
+      let page = page_by_title db "Example" in
+      MM.set_enabled repo true;
+      ignore (mirror_page db page ());
+      let report = Datascript.with_tx_string db
+          (Printf.sprintf "[{:db/id %d :block/title \"example\"}]" page.id) in
+      ignore (Datascript.reset_conn_bang conn report.db_after);
+      ignore (handle_tx_report report ());
+      check_file "case-only rename preserves content" (page_path "pages/example.md")
+        (Some (page_marker uuid ^ "\n\n- text")))
+
+let test_collision_group_reorders_without_losing_mirror_test () =
+  with_mirror_fs (fun () ->
+      let lower_uuid = "11111111-1111-4111-8111-111111111111" in
+      let existing_uuid = "22222222-2222-4222-8222-222222222222" in
+      let conn =
+        conn_with_blocks
+          ~pages_and_blocks:
+            [ pb "Other Collision" ~uuid:lower_uuid
+                ~children:[ blk "incoming" () ] ()
+            ; pb "Same Collision" ~uuid:existing_uuid
+                ~children:[ blk "original" () ] () ]
+          ()
+      in
+      let db = db_of conn in
+      let existing = page_by_title db "Same Collision" in
+      MM.set_enabled repo true;
+      ignore (mirror_page db existing ());
+      check_file "existing collision starts at base path"
+        (page_path "pages/Same Collision.md")
+        (Some (page_marker existing_uuid ^ "\n\n- original"));
+      let lower = page_by_title db "Other Collision" in
+      let report =
+        Datascript.with_tx_string db
+          (Printf.sprintf
+             "[{:db/id %d :block/title \"Same Collision\" :block/name \"same collision\"}]"
+             lower.id)
+      in
+      ignore (Datascript.reset_conn_bang conn report.db_after);
+      ignore (handle_tx_report report ());
+      check_file "lower uuid page moves into the base collision path"
+        (page_path "pages/Same Collision.md")
+        (Some (page_marker lower_uuid ^ "\n\n- incoming"));
+      check_file "existing collision moves to its suffixed path"
+        (page_path "pages/Same Collision (2).md")
+        (Some (page_marker existing_uuid ^ "\n\n- original")))
+
+let test_hidden_collision_member_does_not_preserve_stale_mirror_test () =
+  with_mirror_fs (fun () ->
+      let active_uuid = "11111111-1111-4111-8111-111111111111" in
+      let hidden_uuid = "22222222-2222-4222-8222-222222222222" in
+      let conn =
+        conn_with_blocks
+          ~pages_and_blocks:
+            [ pb "Same Collision" ~uuid:active_uuid
+                ~children:[ blk "active" () ] ()
+            ; pb "Same Collision" ~uuid:hidden_uuid
+                ~properties:[ "logseq.property/hide?", Bool true ]
+                ~children:[ blk "hidden" () ] () ]
+          ()
+      in
+      let db = db_of conn in
+      let active = page_by_title db "Same Collision" in
+      MM.set_enabled repo true;
+      ignore (mirror_page db active ());
+      check_file "active collision starts at base path"
+        (page_path "pages/Same Collision.md")
+        (Some (page_marker active_uuid ^ "\n\n- active"));
+      let report =
+        Datascript.with_tx_string db
+          (Printf.sprintf
+             "[{:db/id %d :block/title \"Moved Away\" :block/name \"moved away\"}]"
+             active.id)
+      in
+      ignore (Datascript.reset_conn_bang conn report.db_after);
+      ignore (handle_tx_report report ());
+      check "hidden collision member does not keep stale mirror"
+        (not (file_exists (page_path "pages/Same Collision.md"))))
+
 (* (deftest rename-updates-linking-page-mirror-test ...) *)
 let test_rename_updates_linking_page_mirror_test () =
   with_mirror_fs (fun () ->
@@ -1600,7 +1916,9 @@ let test_rename_updates_linking_page_mirror_test () =
                 ; blocks = [ blk "target" () ] }
             ; Db_test_util.
                 { page = { default_page with pg_title = Some "Source" }
-                ; blocks = [ blk "See [[TargetOld]]" () ] } ]
+                ; blocks = [ blk "See [[TargetOld]]" ()
+                           ; blk "😀" ()
+                           ; blk "😀 [[TargetOld]] é [[TargetOld]] 中" () ] } ]
           ()
       in
       let db = db_of conn in
@@ -1610,7 +1928,7 @@ let test_rename_updates_linking_page_mirror_test () =
       ignore (mirror_page db source ());
       check_file "source mirror before rename"
         (page_path "pages/Source.md")
-        (Some (page_marker (uuid_of source) ^ "\n\n- See [[TargetOld]]"));
+        (Some (page_marker (uuid_of source) ^ "\n\n- See [[TargetOld]]\n- 😀\n- 😀 [[TargetOld]] é [[TargetOld]] 中"));
       let report =
         Datascript.with_tx_string db
           (Printf.sprintf
@@ -1624,7 +1942,7 @@ let test_rename_updates_linking_page_mirror_test () =
       in
       check "linking page mirror updated"
         (content
-         = page_marker (uuid_of source) ^ "\n\n- See [[TargetNew]]");
+         = page_marker (uuid_of source) ^ "\n\n- See [[TargetNew]]\n- 😀\n- 😀 [[TargetNew]] é [[TargetNew]] 中");
       check "old title no longer linked"
         (not (contains_sub content "[[TargetOld]]")))
 
@@ -2462,6 +2780,9 @@ let cases : unit Alcotest.test_case list =
       `Quick
       test_code_block_markdown_list_lines_do_not_consume_block_db_ids_test
   ; Alcotest.test_case
+      "status-code-block-lines-do-not-consume-ordered-block-test" `Quick
+      test_status_code_block_lines_do_not_consume_ordered_block_test
+  ; Alcotest.test_case
       "property-value-lines-do-not-render-db-id-comments-test" `Quick
       test_property_value_lines_do_not_render_db_id_comments_test
   ; Alcotest.test_case "enabled-electron-edit-writes-page-mirror-test" `Quick
@@ -2481,8 +2802,16 @@ let cases : unit Alcotest.test_case list =
       "page-mirror-preserves-markdown-semantic-block-formatting-test" `Quick
       test_page_mirror_preserves_markdown_semantic_block_formatting_test
   ; Alcotest.test_case
+      "page-mirror-retains-unencoded-backlog-status-property-test" `Quick
+      test_page_mirror_retains_unencoded_backlog_status_property_test
+  ; Alcotest.test_case
+      "page-mirror-keeps-tags-outside-code-and-math-fences-test" `Quick
+      test_page_mirror_keeps_tags_outside_code_and_math_fences_test
+  ; Alcotest.test_case
       "page-mirror-emits-todo-for-task-with-default-status-test" `Quick
       test_page_mirror_emits_todo_for_task_with_default_status_test
+  ; Alcotest.test_case "page-mirror-marker-prefixed-task-title-test" `Quick
+      test_page_mirror_marker_prefixed_task_title_test
   ; Alcotest.test_case "page-mirror-skips-empty-placeholder-status-test"
       `Quick test_page_mirror_skips_empty_placeholder_status_test
   ; Alcotest.test_case
@@ -2536,6 +2865,14 @@ let cases : unit Alcotest.test_case list =
       `Quick test_repeated_edits_coalesce_to_latest_content_test
   ; Alcotest.test_case "rename-removes-old-mirror-path-test" `Quick
       test_rename_removes_old_mirror_path_test
+  ; Alcotest.test_case "numbered-collision" `Quick test_numbered_collision
+  ; Alcotest.test_case "existing-renumbered-mirror" `Quick test_renumbered_existing_mirror
+  ; Alcotest.test_case "deferred-path-transfer" `Quick test_deferred_path_transfer
+  ; Alcotest.test_case "case-only-rename" `Quick test_case_only_rename
+  ; Alcotest.test_case "collision-group-reorders-without-losing-mirror-test" `Quick
+      test_collision_group_reorders_without_losing_mirror_test
+  ; Alcotest.test_case "hidden-collision-member-does-not-preserve-stale-mirror-test" `Quick
+      test_hidden_collision_member_does_not_preserve_stale_mirror_test
   ; Alcotest.test_case "rename-updates-linking-page-mirror-test" `Quick
       test_rename_updates_linking_page_mirror_test
   ; Alcotest.test_case

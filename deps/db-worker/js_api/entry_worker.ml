@@ -126,10 +126,28 @@ let remote_invoke_binary_js =
                   [@u])
           (fun exn -> reject (rejection_of_exn name exn) [@u]))
 
+(* Transfer the SQLite buffer directly. Only asset metadata needs Transit. *)
+let export_zip_snapshot_js =
+  fun [@u] repo ->
+    let name = "thread-api/export-zip-snapshot" in
+    Js.Promise.make (fun ~resolve ~reject ->
+        Db_worker_effect.on_any
+          (Worker_core.remote_invoke_binary name repo None)
+          (fun result ->
+            match Wire.get "database" result, result with
+            | Some (Wire.Binary bytes), Wire.Map fields ->
+                let data = U8a.of_string bytes in
+                let metadata = List.remove_assoc (Wire.Keyword "database") fields in
+                let pair = data, Transit_codec.to_string (Wire.Map metadata) in
+                resolve (comlink_transfer pair [| U8a.buffer data |]) [@u]
+            | _ -> reject (rejection_of_exn name (Failure "Invalid ZIP snapshot")) [@u])
+          (fun exn -> reject (rejection_of_exn name exn) [@u]))
+
 let exposed_object =
   [%obj
     { remoteInvoke = remote_invoke_js
     ; remoteInvokeBinary = remote_invoke_binary_js
+    ; exportZipSnapshot = export_zip_snapshot_js
     }]
 
 (* cljs db-worker init + ensure-worker-bootstrap!. The lightning-fs

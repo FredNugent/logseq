@@ -183,6 +183,7 @@ type env = {
 }
 
 type timers = {
+  after_paint : (unit -> unit) -> unit;
   timeout : (unit -> unit) -> int -> int;
   clear_timeout : int -> unit;
   interval : (unit -> unit) -> int -> int;
@@ -484,7 +485,7 @@ val env_css_animations : unit -> bool
 
 val dom_on_document_event : ?capture:bool -> string -> (ev -> unit) -> unit
 val dom_subscribe_document_event : scope:Signal.scope -> ?capture:bool -> string -> (ev -> unit) -> unit
-val dom_subscribe_field_key : scope:Signal.scope -> identifier:string -> (string -> bool) -> unit
+val dom_subscribe_field_key : ?unmodified:bool -> scope:Signal.scope -> identifier:string -> (string -> bool) -> unit
 val dom_subscribe_activation : scope:Signal.scope -> accepts:(el -> bool) -> (unit -> unit) -> unit
 val dom_on_window_event : string -> (ev -> unit) -> unit
 val viewport_width_signal : scheduler:Signal.scheduler -> scope:Signal.scope -> float Signal.signal
@@ -521,7 +522,14 @@ val dom_scroll_row_into_view : scroller:el -> row:el -> unit
 val dom_scroll_table_cell_into_view : el -> unit
 val dom_ensure_fixups : unit -> unit
 
+val after_paint : (unit -> unit) -> unit
 val timers_timeout : (unit -> unit) -> int -> int
+
+(* Wait up to four ticks for native geometry. Callers own the fallback
+   for unresolved rects. Obsolete requests never invoke the callback. *)
+val with_measured_rects :
+  is_current:(unit -> bool) -> pending:(unit -> bool) -> (unit -> unit) -> unit
+
 val timers_clear_timeout : int -> unit
 val timers_interval : (unit -> unit) -> int -> int
 val timers_clear_interval : int -> unit

@@ -266,6 +266,26 @@ let test_validate_block_title_unique_for_pages () =
   validate db (Some "apple") (find_page conn "Banana");
   check "validate-block-title-unique-for-pages case other tag" true
 
+let test_validate_title_character_boundaries () =
+  expect_notification "validate-page-title rejects ordinary slash"
+    ~i18n_key:"page.validation/name-no-slash"
+    (fun () -> Outliner_validate.validate_page_title_characters "foo/bar");
+  Outliner_validate.validate_page_title_characters "2024/01/02";
+  check "validate-page-title allows journal slash" true;
+  expect_notification "validate-page-title rejects hash"
+    ~i18n_key:"page.validation/name-no-hash"
+    (fun () -> Outliner_validate.validate_page_title_characters "foo#bar");
+  List.iter
+    (fun title ->
+      expect_notification
+        ("validate-property-title rejects " ^ title)
+        ~i18n_key:"property.validation/invalid-name"
+        (fun () -> Outliner_validate.validate_property_title title))
+    [ "#property"; "[[property" ];
+  Outliner_validate.validate_property_title "property";
+  Outliner_validate.validate_property_title "[";
+  check "validate-property-title allows plain and single-bracket names" true
+
 (* (deftest validate-block-title-unique-checks-all-candidates ...) *)
 let test_validate_block_title_unique_checks_all_candidates () =
   let conn =
@@ -596,8 +616,10 @@ let test_asset_insert_placement_tree () =
          {default_block with b_title = Some "Target";
           b_children = [{default_block with b_title = Some "Existing child"}]};
          {default_block with b_title = Some ""; b_uuid = Some blank_uuid};
-         {default_block with b_title = Some "Tail"}]}] () in
+         {default_block with b_title = Some "Tail"}]}
+   ; {page = {default_page with pg_title = Some "Empty asset placement"}; blocks = []}] () in
   let page = Option.get (find_page conn "Asset placement") in
+  let empty_page = Option.get (find_page conn "Empty asset placement") in
   let target_uuid = uuid_of
     (Option.get (find_block_by_content (db_of conn) "Target")) in
   let children uuid =
@@ -646,7 +668,11 @@ let test_asset_insert_placement_tree () =
     "10000000-0000-4000-8000-000000000094" "Appended image";
   check "owner upload appends after the existing root tree"
     (children (uuid_of page) = [Some "Before"; Some "Target"; Some "First image";
-       Some "Replacement image"; Some "Tail"; Some "Appended image"])
+       Some "Replacement image"; Some "Tail"; Some "Appended image"]);
+  insert ~target:(uuid_of empty_page) ~sibling:true ~bottom:false ~replace_empty:false
+    "10000000-0000-4000-8000-000000000095" "Page root image";
+  check "page-root sibling insert becomes the first page child"
+    (children (uuid_of empty_page) = [Some "Page root image"])
 
 (* cljs stamps block/created-at+updated-at with (common-util/time-ms) — a
    plain number, never a js/Date — on every save *)
@@ -1121,7 +1147,24 @@ let test_collapse_expand_blocks_op () =
   collapse_op false;
   check "collapse-expand-blocks-op expanded"
     (Ldb.value (entity_by_uuid_exn conn block_uuid) "block/collapsed?"
-     = Some (Bool false))
+     = Some (Bool false));
+  let missing_uuid = "7eedc7c8-2a8b-468c-8684-54e89af77f31" in
+  apply_ops conn
+    [ Wire.List
+        [ Wire.Keyword "collapse-expand-blocks"
+        ; Wire.List
+            [ Wire.List
+                [ Wire.Map
+                    [ Wire.Keyword "block/uuid", Wire.Uuid missing_uuid
+                    ; Wire.Keyword "block/collapsed?", Wire.Bool true ]
+                ; Wire.Map
+                    [ Wire.Keyword "block/uuid", Wire.Uuid block_uuid
+                    ; Wire.Keyword "block/collapsed?", Wire.Bool true ] ]
+            ; Wire.Map [] ] ] ];
+  check "collapse-expand-blocks-op ignores missing blocks"
+    (Datascript.entity (db_of conn) (Lookup_ref ("block/uuid", Uuid missing_uuid)) = None
+     && Ldb.value (entity_by_uuid_exn conn block_uuid) "block/collapsed?"
+        = Some (Bool true))
 
 (* (deftest resolve-indent-outdent-parent-original-test ...) *)
 let test_resolve_indent_outdent_parent_original () =
@@ -2830,6 +2873,7 @@ let cases : unit Alcotest.test_case list =
     Alcotest.test_case "validate-block-title-unique-for-tags" `Quick test_validate_block_title_unique_for_tags;
     Alcotest.test_case "validate-block-title-unique-for-namespaced-pages" `Quick test_validate_block_title_unique_for_namespaced_pages;
     Alcotest.test_case "validate-block-title-unique-for-pages" `Quick test_validate_block_title_unique_for_pages;
+    Alcotest.test_case "validate-title-character-boundaries" `Quick test_validate_title_character_boundaries;
     Alcotest.test_case "validate-block-title-unique-checks-all-candidates" `Quick test_validate_block_title_unique_checks_all_candidates;
     Alcotest.test_case "recycle-page-creates-page-tagged-recycle-when-missing" `Quick test_recycle_page_creates_page_tagged_recycle_when_missing;
     Alcotest.test_case "recycle-page-repairs-untagged-recycle" `Quick test_recycle_page_repairs_untagged_recycle;
@@ -4084,26 +4128,27 @@ let test_insert_cross_block_repeated_page_refs_creates_one_page () =
   check "one internet page" (page_count (db_of conn) "internet" = 1)
 
 let test_insert_case_distinct_class_refs_creates_both () =
-  (* Classes are case-sensitive: #Movie and #movie must create two
-     classes even though both refs share :block/name "movie". *)
-  let conn = conn_with_target () in
-  paste_blocks conn
-    [ [ "block/uuid", Uuid (gen_uuid ())
-      ; "block/title", String "#Movie and #movie"
-      ; "block/tags"
-      , Datascript.List [ class_ref_map "Movie"; class_ref_map "movie" ]
-      ; "block/refs"
-      , Datascript.List [ class_ref_map "Movie"; class_ref_map "movie" ] ] ];
-  check "two movie pages" (page_count (db_of conn) "movie" = 2);
-  let block =
-    Option.get (find_block_by_content (db_of conn) "#Movie and #movie")
+  let check_pair (upper, lower) =
+    check "page lookup uses one canonical name"
+      (Ldb.page_name_sanity_lc upper = lower);
+    let conn = conn_with_target () in
+    let title = "#" ^ upper ^ " and #" ^ lower in
+    paste_blocks conn
+      [ [ "block/uuid", Uuid (gen_uuid ())
+        ; "block/title", String title
+        ; "block/tags", Datascript.List [ class_ref_map upper; class_ref_map lower ]
+        ; "block/refs", Datascript.List [ class_ref_map upper; class_ref_map lower ] ] ];
+    let db = db_of conn in
+    check "two classes share the page lookup key" (page_count db lower = 2);
+    let block = Option.get (find_block_by_content db title) in
+    let tags = Ldb.ref_ents block "block/tags" in
+    let uuids = List.filter_map (fun t -> Ldb.uuid_value t "block/uuid") tags in
+    check "two distinct tag uuids" (List.length (List.sort_uniq String.compare uuids) = 2);
+    check "class titles retain their case"
+      (List.sort String.compare (List.filter_map ent_title tags)
+       = List.sort String.compare [upper; lower])
   in
-  let tag_uuids =
-    Ldb.ref_ents block "block/tags"
-    |> List.filter_map (fun t -> Ldb.uuid_value t "block/uuid")
-    |> List.sort_uniq String.compare
-  in
-  check "two distinct tag uuids" (List.length tag_uuids = 2)
+  List.iter check_pair ["Movie", "movie"; "École", "école"]
 
 let test_all_pages_classifies_paste_created_pages_as_pages () =
   let conn = conn_with_target () in
@@ -6689,8 +6734,24 @@ let test_insert_batch_properties_survive_canonical_replay () =
   check "inserted view retains its feature after canonical replay"
     (Ldb.value view "logseq.property.view/feature-type" = Some (Keyword "query-result"))
 
+let test_insert_view_missing_owner_is_cancelled () =
+  let conn = create_conn_with_blocks ~pages_and_blocks:
+    [{page = {default_page with pg_title = Some "Views"}; blocks = []}] () in
+  let page = Option.get (find_page conn "Views") in
+  let missing_owner = gen_uuid () in
+  let view_uuid = gen_uuid () in
+  apply_ops conn [
+    wop "insert-blocks" [warr [wmap [wkw "block/uuid", Wire.Uuid view_uuid;
+      wkw "block/title", Wire.String "Linked references";
+      wkw "logseq.property/view-for", warr [wkw "block/uuid"; Wire.Uuid missing_owner]]];
+      Wire.Uuid (uuid_of page);
+      wmap [wkw "keep-uuid?", Wire.Bool true; wkw "sibling?", Wire.Bool false;
+        wkw "outliner-op", wkw "insert-blocks"]]];
+  check "canonical replayed view for a missing owner is cancelled" (entity_by_uuid conn view_uuid = None)
+
 let op_construct_cases : unit Alcotest.test_case list =
-  [ Alcotest.test_case "insert-batch-properties-survive-canonical-replay" `Quick test_insert_batch_properties_survive_canonical_replay;
+  [ Alcotest.test_case "insert-view-missing-owner-is-cancelled" `Quick test_insert_view_missing_owner_is_cancelled;
+    Alcotest.test_case "insert-batch-properties-survive-canonical-replay" `Quick test_insert_batch_properties_survive_canonical_replay;
     Alcotest.test_case "insert-asset-canonicalizes-vector-tags" `Quick test_insert_asset_canonicalizes_vector_tags;
     Alcotest.test_case "derive-upload-ops-canonicalizes-create-page-uuid" `Quick test_derive_create_page_canonicalizes_uuid;
     Alcotest.test_case "derive-upload-ops-delete-blocks-with-stale-id-keeps-id" `Quick test_derive_delete_blocks_stale_id_keeps_id;

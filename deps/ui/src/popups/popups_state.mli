@@ -7,6 +7,15 @@ type ac_kind =
   | Template_search
   | Embed_ref
   | Emoji_search
+type tag_choice = {
+  label : string;
+  title : string;
+  alias : string option;
+  class_id : int;
+  show_chip : bool;
+  flashcard_class : bool;
+  icon : string option;
+}
 type item_action =
     Journal of string
   | Emit of string * int
@@ -14,7 +23,7 @@ type item_action =
   | Switch of ac_kind
   | Editor_cmd of string
   | Embed_target of int
-  | Tag_apply of string * int
+  | Tag_apply of tag_choice
   | Tag_create of string
   | Template_apply of string
   | Run_query of bool
@@ -94,6 +103,7 @@ type cm = {
   cx : float;
   cy : float;
   atop : float;
+  abot : float;
   flip : bool;
   block_id : string;
   occurrence_id : string option;
@@ -119,14 +129,6 @@ type preview_content = {
 }
 type pv = { pv_rect : float * float * float * float; pv_content : preview_content; }
 type view = { ac : ac option; cm : cm option; pv : pv option; }
-type tag_choice = {
-  label : string;
-  title : string;
-  alias : string option;
-  class_id : int;
-  flashcard_class : bool;
-  icon : string option;
-}
 type t = {
   vs : view Signal.state;
   gen : int ref;
@@ -157,6 +159,7 @@ val set_pv : t -> pv option -> unit
 val restore_cm_focus : unit -> unit
 val invalidate_ac : t -> unit
 val close_ac : t -> unit
+val dismiss_ac : t -> unit
 val close_ac_attached : string -> unit
 val close_cm : t -> unit
 val highlight_cm : t -> cm_highlight option -> unit
@@ -202,7 +205,7 @@ val on_model_input :
 val detail_obj : (string * Json.t) list -> Json.t
 val insert_text : ac -> string -> int -> unit
 val apply_tag :
-  t -> ac -> existing:int option -> inline:bool -> string -> unit
+  t -> ac -> existing:tag_choice option -> inline:bool -> string -> unit
 val apply_template : t -> ac -> string -> unit
 val run_query : t -> ac -> advanced:bool -> unit
 exception Unsupported_configured_input
@@ -274,12 +277,14 @@ val open_cm :
   ?allow_delete:bool ->
   ?occurrence_id:string option ->
   ?occurrence_type:string option ->
+  ?keyboard:bool ->
   t ->
   scope:string ->
   ax:float ->
   atop:float -> abot:float -> block_id:string -> multi:bool -> unit
 val open_cm_edit :
   ?math_tex:string ->
+  ?keyboard:bool ->
   t ->
   scope:string ->
   ax:float -> atop:float -> abot:float -> block_id:string -> unit
@@ -314,7 +319,7 @@ val open_cm_property_ref :
   ax:float ->
   atop:float -> abot:float -> ref_uuid:string -> ref_title:string -> unit
 val open_cm_sub : t -> index:int -> x:float -> y:float -> unit
-val close_cm_sub : t -> unit
+val close_cm_sub : ?restore_trigger:bool -> t -> unit
 val arm_cm_sub_focus : t -> unit
 val disarm_cm_sub_focus : t -> unit
 val cm_sub_at : t -> int -> cm_sub option

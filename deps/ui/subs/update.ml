@@ -20,24 +20,38 @@ let remove_level_spaces s =
     else Ui_unicode.drop_js_whitespace (String.sub s i (n - i))
 
 (* cljs route.cljs format-page-route-title: block titles are plain block
-   content truncated at 48 JavaScript string units. Melange strings use
-   the same UTF-16 indexing as JavaScript. *)
+   content truncated at 48 UTF-16 units without splitting a grapheme. *)
 let format_block_route_title title =
   let content = remove_level_spaces title in
-  let truncated = Ui_unicode.truncate_utf16 content 48 in
-  if truncated = content then content else truncated ^ "..."
+  let limit = 48 in
+  let truncated = Ui_unicode.truncate_utf16 ~preserve_graphemes:true content (Ui_unicode.utf16_budget limit) in
+  if Ui_text.utf16_length content > limit then truncated ^ "..." else truncated
 
 let page_document_title (page : Model.page) =
   match !Subs_state.current_route with
   | Some (Model.Block_zoom _) -> format_block_route_title page.Model.page_title
   | _ -> page.Model.page_title
 
+let switching_graph model repo = model.phase = Ready && model.repo <> Some repo
+
+let clear_document_items () =
+  Page_delta.reset ();
+  Subs_state.clear_page_items ();
+  Subs_state.clear_journal_items ()
+
 (* side effects of actions — run inside the dispatch (Update.apply) on
    the pre-update action, before the state transition *)
-let effects (action : Action.t) : unit =
+let effects (model : t) (action : Action.t) : unit =
   match action with
   | Action.Boot_graph_ready (repo, _) ->
-      !(Subs_state.on_navigate) ();
+      !(Subs_state.on_navigate) None;
+      if switching_graph model repo then begin
+        clear_document_items ();
+        Subs_state.current_page := None;
+        Subs_state.current_route := None;
+        Subs_state.last_route_page := None;
+        Subs_state.after_page_load := None
+      end;
       Subs_state.current_repo := Some repo;
       Subs_state.current_graph_uuid := None;
       Subs_state.app_hooks.on_graph_opened repo;
@@ -46,7 +60,7 @@ let effects (action : Action.t) : unit =
       Subs_state.app_hooks.plugin_event "current-graph-changed"
         (Json.Object [])
   | Action.Graph_closed ->
-      !(Subs_state.on_navigate) ();
+      !(Subs_state.on_navigate) None;
       Subs_state.current_repo := None;
       Subs_state.current_graph_uuid := None;
       Subs_state.current_page := None;
@@ -54,7 +68,7 @@ let effects (action : Action.t) : unit =
         (Json.Object []);
       Subs_state.current_route := None
   | Action.Boot_failed _ ->
-      !(Subs_state.on_navigate) ()
+      !(Subs_state.on_navigate) None
   | Action.Page_loaded page ->
       Subs_state.app_hooks.nav_load_done ();
       (* a fresh full-fetch replaces the tree at an unknown rev — the
@@ -91,10 +105,8 @@ let effects (action : Action.t) : unit =
   | Action.Page_route_canonicalized uuid ->
       Subs_state.current_route := Some (Model.Page uuid)
   | Action.Navigate_to r ->
-      Page_delta.reset ();
-      Subs_state.clear_page_items ();
-      Subs_state.clear_journal_items ();
-      !(Subs_state.on_navigate) ();
+      clear_document_items ();
+      !(Subs_state.on_navigate) (Some r);
       Subs_state.current_page := None;
       Subs_state.current_route := Some r;
       (* in-graph routes always carry ?graph-id — navigation call sites
@@ -134,6 +146,23 @@ let next_context_revision (model : t) =
     invalid_arg "Model.context_revision exhausted";
   model.context_revision + 1
 
+let reset_route model route =
+  { model with
+    route
+  ; journals_status = Journal_pending
+  ; context_revision = next_context_revision model
+  ; route_page = None
+  ; page_missing = false
+  ; page_ref_count = 0
+  ; unlinked_exists = false
+  ; editing_title = false
+  ; page_menu = None
+  ; appearance = false
+  ; unlinked_open = false
+  ; unlinked_blocks = []
+  ; data_gen = model.data_gen + 1
+  }
+
 let update (model : t) (action : Action.t) : t =
   match action with
   | Action.Boot_graph_ready (repo, config) ->
@@ -141,9 +170,11 @@ let update (model : t) (action : Action.t) : t =
          so the header indicator only shows the new graph once its conn
          reports — a stale "on.idle" would let e2e switch-graph proceed
          while the navigation is still in flight *)
-      { model with phase = Ready; repo = Some repo; graph_config=config; rtc = None
-      ; journals_status = Journal_pending
-      ; context_revision = next_context_revision model }
+      let model =
+        if switching_graph model repo then reset_route model Home
+        else { model with journals_status = Journal_pending; context_revision = next_context_revision model }
+      in
+      { model with phase = Ready; repo = Some repo; graph_config=config; rtc = None; journals = [] }
   | Boot_failed message ->
       { model with phase = Failed message
       ; journals_status = Journal_pending
@@ -213,22 +244,7 @@ let update (model : t) (action : Action.t) : t =
            else model.data_gen + 1)
       }
   | Page_route_canonicalized uuid -> { model with route = Model.Page uuid }
-  | Navigate_to route ->
-      { model with
-        route
-      ; journals_status = Journal_pending
-      ; context_revision = next_context_revision model
-      ; route_page = None
-      ; page_missing = false
-      ; page_ref_count = 0
-      ; unlinked_exists = false
-      ; editing_title = false
-      ; page_menu = None
-      ; appearance = false
-      ; unlinked_open = false
-      ; unlinked_blocks = []
-      ; data_gen = model.data_gen + 1
-      }
+  | Navigate_to route -> reset_route model route
   | Title_edit_start -> { model with editing_title = true; title_edit_click = None }
   | Title_edit_start_at point -> { model with editing_title = true; title_edit_click = Some point }
   | Title_edit_done -> { model with editing_title = false; title_edit_click = None }
@@ -240,6 +256,7 @@ let update (model : t) (action : Action.t) : t =
         page_menu = if open_ then None else model.page_menu }
   | Dismiss_all ->
       { model with page_menu = None; appearance = false }
+  | Toggle_left_sidebar when not (Model.sidebar_enabled model) -> model
   | Toggle_left_sidebar ->
       (* cljs set-left-sidebar-open! persists to storage *)
       let open_ = not model.left_sidebar_open in
@@ -248,11 +265,6 @@ let update (model : t) (action : Action.t) : t =
       Subs_state.app_hooks.plugin_event "sidebar-visible-changed"
         (Json.Object [ ("visible", Json.Bool open_) ]);
       { model with left_sidebar_open = open_ }
-  | Toggle_right_sidebar ->
-      let open_ = not model.right_sidebar_open in
-      Subs_state.app_hooks.plugin_event "sidebar-visible-changed"
-        (Json.Object [ ("visible", Json.Bool open_) ]);
-      { model with right_sidebar_open = open_ }
   | Toast_push t ->
       { model with
         toasts = { t with toast_id = model.toast_next } :: model.toasts
@@ -272,7 +284,6 @@ let update (model : t) (action : Action.t) : t =
   | Toasts_clear -> { model with toasts = [] }
   | Unlinked_toggle_open ->
       { model with unlinked_open = not model.unlinked_open }
-  | Help_toggle -> { model with help_open = not model.help_open }
   | Rtc_state rtc -> { model with rtc = Some rtc }
   | Rtc_state_clear -> { model with rtc = None }
   | Search_index_notice repo ->
@@ -365,7 +376,7 @@ let capture_publication action dispatch =
 
 let apply (model : t) (action : Action.t) : t =
   let before_generation = !Subs_state.load_gen in
-  effects action;
+  effects model action;
   let next = update model action in
   (match !publication_observer with
    | Some (expected, observe) when action == expected ->

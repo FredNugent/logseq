@@ -300,7 +300,7 @@ let rec property_idents = function
   | COp (_, children) -> List.concat_map property_idents children
   | CText _ | CInvalid _ -> []
 
-let same_choice a b = a = b || Fuzzy.lowercase a = Fuzzy.lowercase b
+let same_choice a b = a = b || Fuzzy.lowercase_host a = Fuzzy.lowercase_host b
 
 let choice properties ident title =
   let matches = if List.exists (fun (_, id) -> id = ident) closed_filters
@@ -328,7 +328,7 @@ let icon_color = function
       | "search" -> Some "var(--rx-cyan-11)"
       | "calendar" -> Some "var(--rx-crimson-11)"
       | "dice" -> Some "var(--rx-plum-11)"
-      | _ -> Option.map snd (Icons.status_colors id))
+      | _ -> Option.map snd (Icons.choice_colors id))
   | _ -> None
 
 (* Journal ranges include both endpoints. Keep presets relative in the source. *)

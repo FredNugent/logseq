@@ -23,6 +23,7 @@ let is_mac () = native_system = "Darwin"
 
 external reveal_in_explorer : string -> unit = "logseq_native_reveal_in_explorer"
 external process_id : int -> int = "logseq_native_process_id"
+external process_exited : int -> bool = "logseq_native_process_exited"
 
 external read_online : unit -> bool option = "logseq_native_network_online"
 
@@ -349,6 +350,8 @@ let preferences_changed = ref (fun () -> ())
 
 let update_preferences update =
   let result = with_state_lock (fun () ->
+    let previous = Hashtbl.copy ls and loaded = !ls_loaded in
+    try
       reload_state_unlocked ();
       let result = update () in
       (* Keep embedded legacy credentials untouched. Before credential
@@ -360,7 +363,12 @@ let update_preferences update =
           deferred_preferences_file ()
         else state_file () in
       write_state_unlocked path;
-      result) in
+      result
+    with (Sys_error _ | Unix.Unix_error _) as error ->
+      Hashtbl.clear ls;
+      Hashtbl.iter (Hashtbl.replace ls) previous;
+      ls_loaded := loaded;
+      raise error) in
   !preferences_changed ();
   result
 

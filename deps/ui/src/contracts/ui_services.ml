@@ -247,6 +247,7 @@ type env = {
 (* Host timers — the same setTimeout/clearTimeout contract the DOM API
    exposes, so shared code never reaches for window.*)
 type timers = {
+  after_paint : (unit -> unit) -> unit;
   timeout : (unit -> unit) -> int -> int;
   clear_timeout : int -> unit;
   interval : (unit -> unit) -> int -> int;
@@ -600,9 +601,10 @@ let env_css_animations () = (get ()).env.css_animations ()
 let dom_on_document_event ?capture name f = (get ()).dom.on_document_event ?capture name f
 let dom_subscribe_document_event ~scope ?capture name f =
   Signal.on_dispose scope ((get ()).dom.subscribe_document_event ?capture name f)
-let dom_subscribe_field_key ~scope ~identifier handle =
+let dom_subscribe_field_key ?(unmodified = false) ~scope ~identifier handle =
   dom_subscribe_document_event ~scope ~capture:true "keydown" (fun event ->
     if not event.composing && not event.default_prevented &&
+       not (unmodified && (event.ctrl || event.meta || event.shift || event.alt)) &&
        Option.fold ~none:false ~some:(fun el -> el.closest ("#" ^ identifier) <> None) event.target &&
        Option.fold ~none:false ~some:handle event.key then begin
       event.prevent_default ();
@@ -677,7 +679,18 @@ let dom_scroll_table_cell_into_view cell =
   (get ()).dom.scroll_table_cell_into_view cell
 let dom_ensure_fixups () = (get ()).dom.ensure_fixups ()
 
+let after_paint f = (get ()).timers.after_paint f
 let timers_timeout f ms = (get ()).timers.timeout f ms
+
+let with_measured_rects ~is_current ~pending f =
+  let rec wait remaining =
+    if is_current () then
+      if remaining > 0 && pending () then
+        ignore (timers_timeout (fun () -> wait (remaining - 1)) 32)
+      else f ()
+  in
+  wait 4
+
 let timers_clear_timeout id = (get ()).timers.clear_timeout id
 let timers_interval f ms = (get ()).timers.interval f ms
 let timers_clear_interval id = (get ()).timers.clear_interval id

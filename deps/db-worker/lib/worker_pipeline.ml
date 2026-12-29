@@ -373,22 +373,10 @@ let fix_page_tags (report : tx_report) : tx_op list =
 (* ---------- fix-inline-built-in-page-classes ---------- *)
 
 let contains_sub (s : string) (sub : string) : bool =
-  let n = String.length s and m = String.length sub in
-  let rec go i = i + m <= n && (String.sub s i m = sub || go (i + 1)) in
-  go 0
+  String_scan.contains s sub
 
 let replace_sub_all (s : string) (sub : string) : string =
-  let n = String.length s and m = String.length sub in
-  let b = Buffer.create n in
-  let rec go i =
-    if i + m <= n && String.sub s i m = sub then go (i + m)
-    else if i < n then begin
-      Buffer.add_char b s.[i];
-      go (i + 1)
-    end
-  in
-  go 0;
-  Buffer.contents b
+  Common_util.str_replace_all s sub ""
 
 (* cljs remove-inline-page-class-from-title *)
 let remove_inline_page_class_from_title (block : entity) (page_tag : entity)
@@ -573,8 +561,10 @@ let toggle_page_and_block (db : db) (report : tx_report) : tx_op list =
           match block_after with
           | None -> []
           | Some ba ->
-              if move_to_library && not (Ldb.is_page ba) then
-                (* move non-page block to Library *)
+              let asset_ = Ldb.asset ba in
+              if move_to_library && not (Ldb.is_page ba) && not asset_ then
+                (* move non-page block to Library; asset objects must remain
+                   asset blocks rather than becoming page/asset hybrids *)
                 Block_map.to_tx_op db
                   [ "db/id", Int64 (Int64.of_int id)
                   ; "block/name",
@@ -589,7 +579,7 @@ let toggle_page_and_block (db : db) (report : tx_report) : tx_op list =
                 (* page moved under another page — register the
                    topmost namespace root in Library *)
                 move_parent_to_library_tx (Ldb.ref_ent ba "block/parent")
-              else if (not move_under_page) && d.added
+              else if (not move_under_page) && d.added && not asset_
                       && (match block_before with
                           | None -> true
                           | Some bb -> not (Ldb.is_page bb))
@@ -1232,11 +1222,15 @@ let reference_attrs_cached (db : db) : string list =
 
 let reference_owner_ids_at (db : db) (attrs : string list)
     (target_id : entity_id) : entity_id list =
-  List.concat_map
+  let owner_ids = ref Db_reference.IdSet.empty in
+  List.iter
     (fun attr ->
-      List.map (fun (d : datom) -> d.e)
-        (List.of_seq (datoms db Avet ~a:attr ~v:(Ref target_id) ())))
-    attrs
+      Seq.iter
+        (fun (d : datom) ->
+          owner_ids := Db_reference.IdSet.add d.e !owner_ids)
+        (datoms db Avet ~a:attr ~v:(Ref target_id) ()))
+    attrs;
+  Db_reference.IdSet.elements !owner_ids
 
 let projected_reference_owner_ids (report : tx_report) : entity_id list =
   let db_before = report.db_before and db_after = report.db_after in
