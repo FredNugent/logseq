@@ -25,7 +25,7 @@ external cpu_presenter_resize : int -> int -> int -> string option
   = "logseq_native_cpu_presenter_resize"
 external cpu_presenter_update : int -> int * int * int * int -> bytes -> int -> string option
   = "logseq_native_cpu_presenter_update"
-external cpu_presenter_present : int -> unit = "logseq_native_cpu_presenter_present"
+external cpu_presenter_present : int -> int * int -> unit = "logseq_native_cpu_presenter_present"
 external set_metal_layer_style : int -> float -> int * int * int * int -> unit
   = "logseq_native_set_metal_layer_style"
 external memory_usage : unit -> int * int * int = "logseq_native_memory_usage"
@@ -150,7 +150,6 @@ let input_of_event state e =
   let open Input in
   match kind with
   | Sdl.Event.Window (Resized, w, h) -> Some (Resize (w, h))
-  | Window (Close_requested, _, _) -> Some Quit_input
   | Key_down key ->
     let scancode = shortcut_scancode ~mac:state.mac ~scancode:key.scancode
         ~keycode:key.keycode ~modified_keycode:key.modified_keycode
@@ -175,3 +174,18 @@ let input_of_event state e =
   | Drop_text text -> Some (Drop_text text)
   | Quit -> Some Quit_input
   | _ -> None
+
+let selection_items ~editing ~label =
+  let open Lui_sdl3.Scancode in
+  let copy = c, label "ui/copy" and all = a, label "editor/select-all" in
+  if editing then [x, label "editor/cut"; copy; v, label "editor/paste"; all]
+  else [copy; all]
+
+(* Ctrl+A on a fully selected editor promotes the selection to the block.
+   The text menu must keep the selection inside the editor. *)
+let selection_action scancode ~copy ~select_all ~clipboard =
+  let open Lui_sdl3.Scancode in
+  if scancode = c then copy ()
+  else if scancode = a then select_all ()
+  else if scancode = x then clipboard `Cut
+  else if scancode = v then clipboard `Paste

@@ -33,17 +33,18 @@ let open_category id =
    controls. Row identifiers also work when a setting has a custom label. *)
 let tokens_available () = Rtc_flows.logged_in () && Rtc_flows.rtc_group ()
 
-let search_entries ~updates items =
+let search_entries ~updates ~titlebar items =
   let rows tab entries =
     List.map (fun (key, label) -> tab, T.t label, "settings-" ^ key) entries
   in
   List.map (fun (tab, label, _, _) -> tab, label, "") items
   @ rows "general"
-      [ "ver", "settings.general/current-version"; "lang", "settings.general/language"
-      ; "appearance", "settings.general/appearance"; "scheme", "settings.general/color-scheme"
-      ; "theme", "settings.general/theme"; "accent", "settings.general/accent-color"
-      ; "preview", "settings.general/preview"; "font", "settings.general/editor-font"
-      ; "cfg", "settings.general/custom-configuration"; "css", "settings.general/custom-theme" ]
+      ([ "ver", "settings.general/current-version"; "lang", "settings.general/language" ]
+       @ (if titlebar then ["native-titlebar", "settings.general/native-titlebar"] else [])
+       @ [ "appearance", "settings.general/appearance"; "scheme", "settings.general/color-scheme"
+         ; "theme", "settings.general/theme"; "accent", "settings.general/accent-color"
+         ; "preview", "settings.general/preview"; "font", "settings.general/editor-font"
+         ; "cfg", "settings.general/custom-configuration"; "css", "settings.general/custom-theme" ])
   @ rows "editor"
       [ "dfmt", "settings.editor/custom-date-format"; "brackets", "settings.editor/show-brackets"
       ; "wide", "settings.editor/wide-mode"; "outdent", "settings.editor/preferred-outdenting"
@@ -58,20 +59,21 @@ let search_entries ~updates items =
             ["automatic-backups", "settings.advanced/automatic-backups"] else [])
        @ if updates then ["auto-update", "settings.advanced/auto-updater"] else [])
   @ rows "features"
-      ([ "homep", "settings.features/home-default-page"; "plugs", "settings/plugins"
-       ; "cards", "settings.features/enable-flashcards" ]
+      ([ "homep", "settings.features/home-default-page"; "plugs", "settings/plugins" ]
        @ (if Worker_client.supports_markdown_mirror () && Runtime.repo () <> "" then
             ["markdown-mirror", "settings.features/markdown-mirror"] else []))
 
+  @ rows "core-plugins"
+      (List.map (fun (p : Core_plugins.plugin) -> p.key, p.label) (Core_plugins.available ()))
   @ rows "developer"
       (["devm", "settings.advanced/developer-mode"]
        @ (if Option.is_some (Ui_services.desktop_server ()) then
             ["httpsrv", "server/title"; "mcp", "settings.ai/enable-mcp-server"] else [])
        @ (if tokens_available () then ["tokens", "settings/personal-access-tokens"] else []))
 
-let search_settings ~updates items (ctx : Lui_ui.ui_context) =
+let search_settings ~updates ~titlebar items (ctx : Lui_ui.ui_context) =
   let query = Signal.map (fun (s : S.t) -> s.query) (S.signal ()) in
-  let entries = search_entries ~updates items in
+  let entries = search_entries ~updates ~titlebar items in
   let matches value =
     let term = String.trim value in
     List.filter (fun (_, label, _) -> T.contains_ci label term) entries

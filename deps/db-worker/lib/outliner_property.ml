@@ -1042,6 +1042,7 @@ let update_property conn (db_ident : string) (property : entity)
                     Wire.String
                       "This property's type can't be changed because it has \
                        existing data.")
+                 ; (Wire.keyword "i18n-key", Wire.keyword "property.validation/type-change-with-data")
                  ; (Wire.keyword "type", Wire.keyword "error") ]) ]));
   if tx_data <> [] then
     Db_transact.transact conn tx_data
@@ -1142,6 +1143,11 @@ let ref_attrs_for_cleanup db : attr list =
   in
   List.sort_uniq String.compare (Db_schema.ref_type_attributes @ dynamic)
 
+let is_node_wrapper value =
+  match Ldb.ref_ent value "logseq.property/created-from-property" with
+  | Some property -> ent_property_type property = Some "node"
+  | None -> false
+
 (* retract-value-blocks-tx — only retract leaf value blocks with no
    incoming references outside the nodes releasing them. Child blocks,
    node-property wrappers, history records and cross-property links all
@@ -1167,10 +1173,7 @@ let retract_value_blocks_tx db (values : entity list) ~(releasing_attr : attr)
              List.exists
                (fun (d : datom) ->
                   match Ldb.ent_of_id db d.e with
-                  | Some wrapper -> (
-                      match Ldb.ref_ent wrapper "logseq.property/created-from-property" with
-                      | Some property -> ent_property_type property = Some "node"
-                      | None -> false)
+                  | Some wrapper -> is_node_wrapper wrapper
                   | None -> false)
                (List.of_seq (datoms db Avet ~a:"block/title" ~v:(String uuid) ()))
          | _ -> false
@@ -1660,6 +1663,10 @@ let convert_ref_property_values conn (property_id : string) (value : Wire.t)
                  ; (Wire.keyword "property-type", Wire.Keyword property_type)
                  ; (Wire.keyword "value", value)
                  ; (Wire.keyword "many?", Wire.Bool many)
+                 ; (Wire.keyword "payload", Wire.Map
+                     [ Wire.keyword "type", Wire.keyword "error"
+                     ; Wire.keyword "i18n-key", Wire.keyword "property.validation/convert-many"
+                     ; Wire.keyword "message", Wire.String "Failed to convert multiple property values." ])
                  ; (Wire.keyword "message",
                     Wire.String
                       ("Failed to convert many property values: "

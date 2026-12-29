@@ -26,6 +26,9 @@ external native_malloc_trim : unit -> bool = "logseq_native_malloc_trim"
 external native_titlebar_blend : unit -> unit
   = "logseq_native_titlebar_blend"
 
+external install_windows_caption : int -> unit = "logseq_install_windows_caption"
+external windows_caption_size : int -> bool -> (int * int) option = "logseq_windows_caption_size"
+
 external native_metal_noanim : int -> unit = "logseq_native_metal_noanim"
 
 (* Align the macOS window buttons with the app header and read the
@@ -108,7 +111,7 @@ let log fmt = Printf.printf (fmt ^^ "\n%!")
 let warn fmt = Printf.eprintf (fmt ^^ "\n%!")
 
 let desktop_server_control =
-  Native_server_control.init
+  Native_server_control.init ~loopback:Native_plugins.loopback
     ~lifecycle:(function
       | `Quit -> Host.enqueue Sdl.push_quit_event
       | `Relaunch -> Host.enqueue Ui_services.doc_restart)
@@ -1326,10 +1329,21 @@ module Host_media = struct
 end
 
 
+external webview_edit : int -> string -> bool = "logseq_webview_edit"
+external webview_press_point : int -> float * float = "logseq_webview_press_point"
+
 type clipboard_asset = Clipboard_file of string | Clipboard_png of string
 
 external read_clipboard_assets : unit -> clipboard_asset list
   = "logseq_native_clipboard_assets"
+
+let chat_paths paths =
+  List.filter_map (fun path ->
+    match Unix.stat path with
+    | stat when stat.Unix.st_kind = Unix.S_REG ->
+        Some (Js.Json.JObject ["path", JString path; "name", JString (Filename.basename path);
+                               "size", JNumber (float stat.st_size)])
+    | _ | exception Unix.Unix_error _ -> None) paths
 
 let clipboard_files () =
   let open Js.Json in
@@ -1380,6 +1394,7 @@ let () =
                    minor_heap_size = max gc.minor_heap_size (1024 * 1024) };
   let allocation_profile = ref None in
   let allocation_done = ref false in
+  let allocation_trigger_mtime = ref 0. in
   let allocation_census = ref None in
   let allocation_samples = Hashtbl.create 32 in
   let allocation_mutex = Mutex.create () in
@@ -1447,6 +1462,7 @@ let () =
     | _ -> () in
   let start_allocation now =
     capture_started := now;
+    census_done := false;
     allocation_profile := Some (Gc.Memprof.start ~sampling_rate:0.0001 ~callstack_size:12
       {Gc.Memprof.alloc_minor=sample_allocation; alloc_major=sample_allocation;
        promote=(fun allocation -> Some allocation);
@@ -1461,14 +1477,11 @@ let () =
   Daemon_client.boot_mark "main enter";
   debug := (try Sys.getenv "LOGSEQ_NATIVE_DEBUG" <> "" with _ -> false);
   dump := (try Sys.getenv "LOGSEQ_NATIVE_DUMP" <> "" with _ -> false);
-  (* AppKit popups are macOS-only. Linux uses the same LUI overlay
-     menus as the other non-AppKit hosts. *)
+  (* Use LUI popups on every desktop. AppKit stays opt-in for testing. *)
   (match Host_platform.is_macos, Sys.getenv_opt "LOGSEQ_NATIVE_MENUS" with
-   | true, None -> Unix.putenv "LOGSEQ_NATIVE_MENUS" "1"
    | false, Some value when value <> "0" ->
      failwith "LOGSEQ_NATIVE_MENUS is only supported on macOS"
-   | false, _ -> Unix.putenv "LOGSEQ_NATIVE_MENUS" "0"
-   | true, Some _ -> ());
+   | _ -> ());
   (try
      if Sys.getenv "LOGSEQ_NATIVE_TREEDUMP" <> "" then
        Sys.set_signal Sys.sigusr1
@@ -1520,6 +1533,25 @@ let () =
     | Some _, Some _ -> invalid_arg "A window cannot be both Settings and Quick Capture"
   in
   let capture_window = Option.is_some quick_capture_window in
+  let custom_titlebar =
+    if Host_platform.is_macos then false
+    else begin
+      let key = "window/native-titlebar?" in
+      let get () =
+        match Platform_native.local_storage_get key with
+        | None -> true
+        | Some value -> bool_of_string value in
+      Settings_page.install_titlebar ~get
+        ~set:(fun on ->
+          try Platform_native.local_storage_set key (string_of_bool on)
+          with Sys_error _ | Unix.Unix_error _ ->
+            Toast.error (I18n.t "ui/save-changes-error"));
+      window = Boot.Main && not (Pdf.popout_mode ()) && not (get ())
+    end in
+  let windows_caption = custom_titlebar && Sys.win32 in
+  let caption_pixels = ref (0, 0) in
+  if custom_titlebar then
+    Chrome.set_window_controls (Some (if windows_caption then Native {width=0; height=0} else Drawn false));
   if Host_platform.platform_code = 4 then begin
     if capture_window then begin
       (match Capture_service.try_lock_editor () with
@@ -1531,6 +1563,9 @@ let () =
   end;
   let mac_main_window = Host_platform.is_macos && not capture_window &&
     not Settings_window.is_child && not offscreen_test in
+  let keep_running_on_close = mac_main_window && not (Pdf.popout_mode ()) in
+  if keep_running_on_close then
+    sdl_ok (Sdl3.Sdl.Hint.set "SDL_QUIT_ON_LAST_WINDOW_CLOSE" "0");
   if Host_platform.is_macos then
     Keymap_data.quick_capture_support := Some Capture_service.supports_key;
   let width = Option.value width_override ~default:(if capture_window then 570 else if Settings_window.is_child then 820 else 1440)
@@ -1616,7 +1651,11 @@ let () =
       theme = Sdl3.Sdl.system_theme_dark ||
       (gnome && theme = Sdl3.Sdl.system_theme_unknown && gnome_prefers_dark ()))
   in
-  let init_sdl () = sdl_ok (Sdl.init Sdl.Init.(video + events)) in
+  let init_sdl () =
+    let priority = Sdl3.T.(hint_priority_to_enum HINT_OVERRIDE) in
+    sdl_ok (Sdl3.Sdl.Hint.set_with_priority "SDL_VIDEO_ALLOW_SCREENSAVER" "1" priority);
+    sdl_ok (Sdl.init Sdl.Init.(video + events))
+  in
   let prefers_dark =
     if linux then begin
       init_sdl ();
@@ -1628,7 +1667,8 @@ let () =
      touches no SDL/Metal state. Run it on a spare domain while this
      thread does window + renderer setup; joined below right before
      the init patches are applied. *)
-  Lazy_children.enable_windowed_rows ();
+  let moved_row = ref None in
+  Lazy_children.enable_windowed_rows ~before_move:(fun node -> moved_row := node);
   Pdf.needs_password := Host_pdf.needs_password;
   Pdf.forget_unlocked := Host_pdf.forget_unlocked;
   let initialize () =
@@ -1663,8 +1703,9 @@ let () =
   sdl_ok (Sdl.gl_set_attribute Sdl.Gl.doublebuffer 1);
   let flags gl =
     let base = Sdl.Window.(resizable + high_pixel_density) in
-    let base = if capture_window then Sdl.Window.(base + borderless + hidden)
-               else if Sys.win32 || offscreen_test || Settings_window.accessory then Sdl.Window.(base + hidden) else base in
+    let base = if capture_window || custom_titlebar then Sdl.Window.(base + borderless) else base in
+    let base = if capture_window || Sys.win32 || offscreen_test || Settings_window.accessory
+      then Sdl.Window.(base + hidden) else base in
     if gl then Sdl.Window.(base + opengl) else base
   in
   let win =
@@ -1696,6 +1737,7 @@ let () =
       and y = read Sdl3.T.Rect.y_ + top + max 0 ((usable_h - top - bottom - h) / 2) in
       sdl_ok (Window.set_position !win x y)
     end;
+    if windows_caption then install_windows_caption (Sdl.get_window_id !win);
     Sdl.show_window !win
   end;
   let metal =
@@ -1720,7 +1762,21 @@ let () =
     end else None
   in
   if capture_window then style_quick_capture (Sdl.get_window_id !win);
-  if Settings_window.is_child then Sdl.set_window_minimum_size !win ~w:700 ~h:360;
+  (* Use the shell's existing 640px breakpoint as a conservative physical
+     desktop floor for SDL window coordinates, paired with the existing
+     360px Settings height floor. This is not a guarantee that the sidebar
+     stays docked: the responsive overlay below the 640-unit layout
+     breakpoint remains deliberate under display scaling and content zoom.
+     Apply the minimum exactly once here. SDL_SetWindowMinimumSize also
+     issues a size request from SDL's last floating size, so rewriting it
+     during resize or zoom can disturb compositor- or user-chosen geometry.
+     PDF popouts are not exempt: the same window can navigate from a PDF to
+     the normal graph workspace (the Annotations page or a linked
+     highlight), and popouts open at the same 1440x900 primary size anyway.
+     Quick Capture stays exempt because it is a compact capture-only
+     window. *)
+  if Settings_window.is_child then Sdl.set_window_minimum_size !win ~w:700 ~h:360
+  else if not capture_window then Sdl.set_window_minimum_size !win ~w:640 ~h:360;
   (match position_override with
    | Some (x, y) ->
        let open Sdl3.Categories.Video in
@@ -1875,7 +1931,7 @@ let () =
                        img.Lui_raster.Image.pix stride))
                dirty;
            let upload_done = perf_s () in
-           Native_window.cpu_presenter_present window_id;
+           Native_window.cpu_presenter_present window_id !caption_pixels;
            let presented = perf_s () in
            Renderer_metrics.record_phase metrics Raster
              ((raster_done -. started) *. 1000.);
@@ -1998,6 +2054,15 @@ let () =
                     Lui_host.render =
                       (fun s ->
                          Lui_gl.render gl s;
+                         let w, h = !caption_pixels in
+                         if w > 0 then begin
+                           let module Gl = Tgl3.Gl in
+                           Gl.enable Gl.scissor_test;
+                           Gl.scissor (s.width - w) (s.height - h) w h;
+                           Gl.clear_color 0. 0. 0. 0.;
+                           Gl.clear Gl.color_buffer_bit;
+                           Gl.disable Gl.scissor_test
+                         end;
                          Bytes.empty) }
                 , true, None )
               | Error m ->
@@ -2017,7 +2082,7 @@ let () =
   let editor_ime = Host_interaction.Editor_ime.create () in
   let caret_blink_on = ref true
   and caret_blink_deadline = ref 0.
-  and caret_last_key = ref (None : (string * int) option) in
+  and caret_last_key = ref None in
   let overlay_viewport = ref (fun () -> (0, 0, 1.)) in
   let overlay_generation () =
     if metrics.panel_open then Renderer_metrics.panel_generation ~now:(perf_s ()) else 0 in
@@ -2048,7 +2113,7 @@ let () =
                     let caret =
                       match !editor_ime with
                       | Some (_, ime) -> Host_requests.editor_overlay_ops ~ime ~color
-                      | None when !caret_blink_on ->
+                      | None when !caret_blink_on && not (Pane_driver_host.moving ()) ->
                           Host_requests.editor_overlay_ops ~ime:Lui_ime.initial ~color
                       | None -> []
                     in
@@ -2101,13 +2166,18 @@ let () =
                          cached_overlay := Some
                            (retained_ops, retained_glyphs, key, s.Lui_scene.ops,
                             s.Lui_scene.glyphs, s.Lui_scene.width)))
-                  (fun () -> (!renderer_cell).Lui_host.render s))) }
+                  (fun () ->
+                    Pane_driver_host.decorate ~now:(perf_s ()) s;
+                    (!renderer_cell).Lui_host.render s))) }
   in
   let host_cell = ref None in
   let host_req_repaint = ref false in
   let image_visible = ref (fun _ -> false) in
   let resume_media = ref None in
   let resume_embeds = ref None in
+  let resume_a11y = ref None in
+  let a11y_deferred = ref false in
+  let a11y_last_focus_state = ref (0, 0, 0) in
   let images_cell = ref None in
   let plugin_image_source store id url =
     let plugin_private =
@@ -2135,6 +2205,12 @@ let () =
                ; follow_redirects = false
                ; max_redirects = 0
                })
+    | None when Lui_query.data_attr store id "data-chat-attachment" = Some "true" ->
+        (match String.split_on_char ',' url with
+         | [("data:image/png;base64" | "data:image/jpeg;base64" |
+             "data:image/gif;base64" | "data:image/webp;base64"); data] ->
+             Lui_resource_loaders.Bytes (Bytes.of_string (Transit.base64_decode data))
+         | _ -> Lui_resource_loaders.Bytes Bytes.empty)
     | None -> Host_images.source_of_url url
   in
   let images = Host_images.create ~source:plugin_image_source ~pixel_scale:(fun () -> !scale_cell)
@@ -2183,7 +2259,10 @@ let () =
     | None -> Rects.zero
   in
   let shifted_layout_rect id =
-    Option.bind !host_cell (fun host -> Lui_host.presented_rect host id) in
+    match !host_cell with
+    | None -> None
+    | Some host -> Lui_host.presented_rect host id
+  in
   let shifted_rect id = Option.value ~default:Rects.zero (shifted_layout_rect id) in
   let walk_visible_frames ?after visit =
     let host = Option.get !host_cell in
@@ -2330,19 +2409,19 @@ let () =
   Render_libs.youtube_seek_hook := Host_webviews.seek_youtube webviews;
   Render_libs.youtube_time_hook := Host_webviews.playback_time webviews;
   Render_libs.embeds_input_capture_hook := Host_webviews.set_input_capture webviews;
-  let content_bounds = Hashtbl.create 16 in
+  let content_bounds = Text_engine.Int_tbl.create 16 in
   let bounds_revision = ref (-1, -1) in
   let content_box id =
     let host = Option.get !host_cell in
     let revision = Lui_store.layout_rev (store_of ()), Lui_host.invalidation_count host in
     if !bounds_revision <> revision then begin
-      Hashtbl.reset content_bounds; bounds_revision := revision
+      Text_engine.Int_tbl.reset content_bounds; bounds_revision := revision
     end;
-    match Hashtbl.find_opt content_bounds id with
-    | Some bounds -> bounds
-    | None ->
+    match Text_engine.Int_tbl.find content_bounds id with
+    | bounds -> bounds
+    | exception Not_found ->
     let bounds = Host_interaction.content_bounds ~store:(store_of ()) ~rect_of:engine_rect id in
-    Hashtbl.replace content_bounds id bounds; bounds
+    Text_engine.Int_tbl.replace content_bounds id bounds; bounds
   in
   let rec clip_paint_ancestors id frame =
     match Lui_store.parent (store_of ()) id with
@@ -2379,6 +2458,7 @@ let () =
     | Some parent -> retain_scroll_position store parent
     | None -> ()
   in
+  let end_pin_actions = ref [] in
   let update_scroll_caps id =
     let _, _, right, bottom = content_box id in
     let x, y = Host_interaction.scroll_extent (engine_rect id) ~right ~bottom in
@@ -2411,7 +2491,14 @@ let () =
               cap
             end
         | _ -> cap in
-      Ui.set_scroll_cap ui id cap) cap_y;
+      (* Follow a streaming tail only while the reader is at the previous
+         end. Scrolling up takes precedence until they return to the end. *)
+      let follow = Lui_store.bool_prop (store_of ()) id "scroll-end-pin"
+        && cap > Ui.scroll_cap ui id
+        && Ui.scroll_offset ui id >= Ui.scroll_cap ui id -. 1. in
+      Ui.set_scroll_cap ui id cap;
+      if follow then end_pin_actions := List.rev_append
+        (Ui.scroll_to ui (store_of ()) id cap) !end_pin_actions) cap_y;
     Ui.set_scroll_cap_x ui id x
   in
   let geometry_nodes = Host_interaction.geometry_nodes () in
@@ -2419,11 +2506,11 @@ let () =
      Entries must follow scrollable node lifetime: a detached node can be
      replaced by a fresh scrollable with the same id, and a stale offset
      snapshot would suppress or misdirect the first repaint after remount. *)
-  let painted_scroll_offsets = Hashtbl.create 32 in
+  let painted_scroll_offsets = Text_engine.Int_tbl.create 32 in
   let windowed_nodes store =
     match Lui_store.find_identifier store "all-pages-window",
           Lui_store.find_identifier store "main-content-container" with
-    | Some list, Some scroll -> Some (list, scroll)
+    | Some list, Some scroll when Lui_query.is_desc store list scroll -> Some (list, scroll)
     | _ -> None in
   let windowed_offset store list =
     Option.bind (Lui_query.data_attr store list "data-window-offset") float_of_string_opt in
@@ -2515,13 +2602,35 @@ let () =
       else Some (Ui.Y, cap, Lui_paint.{ sm_offset = min 1. (window_thumb_offset store id /. cap);
                                        sm_extent = extent })
   in
-  let paint_states = Hashtbl.create 512 in
+  let paint_states = Text_engine.Int_tbl.create 512 in
+  let paint_hover_chain = Text_engine.Int_tbl.create 32 in
+  let paint_focus_chain = Text_engine.Int_tbl.create 32 in
+  let paint_special = ref false in
+  let paint_pressed = ref 0 in
   let painting = ref false in
+  let prepare_paint_states store =
+    Text_engine.Int_tbl.clear paint_states;
+    Text_engine.Int_tbl.clear paint_hover_chain;
+    Text_engine.Int_tbl.clear paint_focus_chain;
+    let rec mark tbl id =
+      if id <> 0 then begin
+        Text_engine.Int_tbl.replace tbl id ();
+        match Lui_store.parent store id with
+        | Some parent when parent <> id -> mark tbl parent
+        | _ -> ()
+      end
+    in
+    mark paint_hover_chain (Ui.hovered ui);
+    mark paint_focus_chain (Ui.focused ui);
+    paint_pressed := Ui.pressed ui;
+    paint_special := Ui.drag_active ui || Ui.open_menu ui <> 0 || Ui.hl_item ui <> 0
+  in
   let read_interaction_state id =
     match !host_cell with
     | Some host ->
         let store = Lui_host.store host in
-        let state = Ui.state_of ui store id in
+        let state = Host_interaction.property_menu_paint_state store
+            ~keyboard:(Ui.keyboard_input ui) ~hovered:(Ui.hovered ui) id (Ui.state_of ui store id) in
         (* Keyboard focus reveals hover actions. Only draw a ring when
            the button provides one explicitly. *)
         if state.focus_visible then
@@ -2535,11 +2644,22 @@ let () =
     | None -> Lui_paint.state_neutral in
   let interaction_state id =
     if not !painting then read_interaction_state id
-    else match Hashtbl.find paint_states id with
+    else if not !paint_special && !paint_pressed <> id
+            && not (Text_engine.Int_tbl.mem paint_hover_chain id)
+            && not (Text_engine.Int_tbl.mem paint_focus_chain id) then
+      match !host_cell with
+      | None -> Lui_paint.state_neutral
+      | Some host ->
+          let store = Lui_host.store host in
+          let selected = Lui_query.bool_prop store id "selected" in
+          let disabled = not (Lui_query.node_enabled store id) in
+          if not selected && not disabled then Lui_paint.state_neutral
+          else { Lui_paint.state_neutral with selected; disabled }
+    else match Text_engine.Int_tbl.find paint_states id with
       | state -> state
       | exception Not_found ->
           let state = read_interaction_state id in
-          Hashtbl.add paint_states id state;
+          Text_engine.Int_tbl.add paint_states id state;
           state in
   let rec hooks =
     Lui_paint.
@@ -2581,7 +2701,7 @@ let () =
                | Some h -> (
                  let store = Lui_host.store h in
                  match
-                   Text_engine.inherited_str store id "text-decoration"
+                   Text_engine.cached_text_decoration text_engine store id
                  with
                  | None -> ops
                  | Some deco ->
@@ -2773,6 +2893,13 @@ let () =
   in
   Lui_paint.register_extension ~identifier:"logseq-pdf"
     { Lui_paint.paint = Host_pdf_viewer.paint ~repaint:repaint_node };
+  Lui_paint.register_extension ~identifier:"logseq-terminal"
+    { Lui_paint.paint = (fun ctx store node box ->
+      let id = Lui_store.node_id node in
+      let ime = Option.value (Host_interaction.Editor_ime.current editor_ime ~focused:id)
+        ~default:Lui_ime.initial in
+      Host_terminal.paint ~blink_on:(!caret_blink_on || Ui.focused ui <> id)
+        ~ime ~measure:(Text_engine.measure_text text_engine) ctx store node box) };
   Pdf.activate_toolbar_action := (fun ~node_id ~instance ~trigger action ->
     let store = store_of () in
     if Ui.accepts_accessibility_input ui store node_id then
@@ -2802,16 +2929,32 @@ let () =
     | _ -> Host_media.video_volume_control id source action);
   Asset_dom.local_media_failed := (fun id source ->
     Host_webviews.local_media_failed webviews id source || Host_media.local_media_failed id source);
+  (* Binding a retained webview can emit an event during paint. Only dispatch
+     it after the frame has finished traversing the mounted tree. *)
+  let browser_events = Queue.create () in
+  Host_webviews.browser_event_sink := (fun node identifier name data ->
+    Queue.push (node, identifier, name, data) browser_events);
+  Lui_paint.register_extension ~identifier:Browser_pane.identifier
+    { Lui_paint.paint = Host_webviews.paint_browser webviews };
   Lui_paint.register_extension ~identifier:"logseq-iframe"
     { Lui_paint.paint = Host_webviews.paint webviews };
-  let measure_memo : (int * string * float * float, (float * float) option) Hashtbl.t =
-    Hashtbl.create 256
+  let measure_memo : (string * float * float * (float * float) option) list Text_engine.Int_tbl.t =
+    Text_engine.Int_tbl.create 256
   in
   let measure_rev = ref (-1, -1) in
   let layout_capture_path = Sys.getenv_opt "LOGSEQ_NATIVE_LAYOUT_CAPTURE" in
   let layout_trace = Option.map open_out_bin (Sys.getenv_opt "LOGSEQ_NATIVE_LAYOUT_TRACE") in
   let layout_moves = ref None and layout_rebuilt = ref false in
   let rect_edits = Hashtbl.create 32 in
+  let deferred_paint_moves = Hashtbl.create 32 in
+  let placement_epoch = ref 0 in
+  let uncovered = ref false and uncovered_abort = ref false in
+  let exception View_rows_uncovered in
+  let view_row_rect id =
+    Option.map (fun (r : Lui_scene.rect) ->
+      r.y /. !scale_cell, r.h /. !scale_cell,
+      !win_w - int_of_float (floor (r.x /. !scale_cell)))
+      (shifted_layout_rect id) in
   let layout_engine = ref None in
   let module Timed_layout = struct
     include Lui_layout
@@ -2823,10 +2966,22 @@ let () =
 
     let take_rect_changes t =
       let moved = Lui_layout.take_rect_changes t in
+      if Hashtbl.length deferred_paint_moves > 0 then begin
+        Hashtbl.iter (fun id () -> Hashtbl.replace moved id ()) deferred_paint_moves;
+        Hashtbl.clear deferred_paint_moves
+      end;
       (* A second paint can materialize virtual rows before populate_rects.
          Keep earlier moves for hit testing without replaying them in paint. *)
       Option.iter (Hashtbl.iter (Hashtbl.replace rect_edits)) !layout_moves;
       layout_moves := Some moved;
+      if !uncovered_abort && Virt_list.has_view_rows () then begin
+        if Hashtbl.length moved > 0 then incr placement_epoch;
+        if Virt_list.has_visible_spacer ~height:(float !win_h) ~rect_of:view_row_rect then begin
+          Hashtbl.iter (fun id () -> Hashtbl.replace deferred_paint_moves id ()) moved;
+          uncovered := true;
+          raise_notrace View_rows_uncovered
+        end
+      end;
       moved
 
     let sync ?scale ?measure ?text_flow ?image_measure ?hidden ?ctx_anchor ?vport ?anchor_shift ~width ~height t store =
@@ -2841,6 +2996,14 @@ let () =
       sync ?scale ?measure ?text_flow ?image_measure ?hidden ?ctx_anchor ?vport ?anchor_shift ~width ~height t store;
       restore_dpi_scroll store;
       restore_outline_scroll store;
+      (* The optimistic reorder can reach the viewport edge before the worker
+         reply. Reveal the retained row against its new layout before painting. *)
+      (match !moved_row with
+       | None -> ()
+       | Some id ->
+           moved_row := None;
+           if Lui_store.mem store id then
+             outline_scroll_actions := !outline_scroll_actions @ Ui.scroll_show ui store id);
       Asset_dom.apply_lightbox_wheel_anchor ();
       metrics.layout_ms <- (perf_s () -. started) *. 1000.;
       let runs = stat_syncs t - before in
@@ -2858,14 +3021,8 @@ let () =
       if runs > 0 then Renderer_metrics.record_phase metrics Layout metrics.layout_ms;
       metrics.layout_count <- metrics.layout_count + runs
   end in
-  let view_row_rect id =
-    Option.map (fun (r : Lui_scene.rect) ->
-      r.y /. !scale_cell, r.h /. !scale_cell,
-      !win_w - int_of_float (floor (r.x /. !scale_cell)))
-      (shifted_layout_rect id) in
   (* A page append or resize can introduce visible rows whose geometry
      did not exist before layout. Never submit that intermediate scene. *)
-  let uncovered = ref false in
   let renderer = {renderer_live with Lui_host.render = (fun scene ->
     uncovered := Virt_list.has_view_rows () &&
       Virt_list.has_visible_spacer ~height:(float !win_h) ~rect_of:view_row_rect;
@@ -2884,26 +3041,31 @@ let () =
         (* a font that finished loading pokes invalidate_layout under
            an unchanged store — that must drop the memo too *)
         let rev =
-          ( Lui_store.revision store'
+          ( Lui_store.layout_rev store'
           , match !host_cell with
             | Some h -> Lui_host.invalidation_count h
             | None -> 0 )
         in
         if rev <> !measure_rev then begin
-          Hashtbl.reset measure_memo;
+          Text_engine.Int_tbl.reset measure_memo;
           measure_rev := rev
         end;
         let scale_now = text_engine.scale () in
         let w = Host_interaction.measure_width w in
         let text = Option.value ~default:text (Logseq_codemirror.projected_text id) in
         let text = Text_engine.folded_text id text in
-        let key = (id, text, w, scale_now) in
-        match Hashtbl.find_opt measure_memo key with
+        let rec find_entry = function
+          | (mt, mw, ms, r) :: _ when mw = w && ms = scale_now && (mt == text || String.equal mt text) -> Some r
+          | _ :: rest -> find_entry rest
+          | [] -> None
+        in
+        let entries = match Text_engine.Int_tbl.find_opt measure_memo id with Some xs -> xs | None -> [] in
+        match find_entry entries with
         | Some r -> r
         | None ->
           let mw, mh = Text_engine.measure_text ~width:w text_engine id text in
           let r = Some (Text_engine.pad_size store' id ~scale:scale_now (mw,mh)) in
-          Hashtbl.replace measure_memo key r;
+          Text_engine.Int_tbl.replace measure_memo id ((text, w, scale_now, r) :: entries);
           r)
       ~renderer ~width:dw ~height:dh ~scale ()
   in
@@ -2914,7 +3076,8 @@ let () =
        header and unclipped grouped rows pin to the horizontal viewport. *)
     || Lui_store.string_prop store id "style-class" = Some "sticky-columns"
   in
-  Lui_host.set_scroll_offsets host ~sticky:sticky_enabled ~epoch:(fun () -> Ui.scroll_epoch ui)
+  Lui_host.set_scroll_offsets host ~sticky:sticky_enabled
+    ~epoch:(fun () -> Ui.scroll_epoch ui + !placement_epoch)
     ~x:(Ui.scroll_offset_x ui) ~y:(Ui.scroll_offset ui);
   let fit_child_hidden = Lui_host.fit_child_hidden host in
   (* Memoize the last hit walk: one input event consults the path at the
@@ -3100,13 +3263,23 @@ let () =
       Host_interaction.rect_approaches_viewport
         ~width:(float !win_w *. !scale_cell)
         ~height:(float !win_h *. !scale_cell) r);
+  let viewport_rect_cache = ref None in
+  let viewport_rect () =
+    let width = float !win_w *. !scale_cell and height = float !win_h *. !scale_cell in
+    match !viewport_rect_cache with
+    | Some (cached_width, cached_height, cached) when cached_width = width && cached_height = height -> cached
+    | _ ->
+      let cached = Lui_scene.rect 0. 0. width height in
+      viewport_rect_cache := Some (width, height, cached);
+      cached
+  in
   let visible_rect_in_viewport id =
+    let viewport = viewport_rect () in
     match shifted_layout_rect id with
-    | Some rect when Lui_focus.chain_visible store id && not (Ui.hidden ui store id) ->
+    | Some rect when Lui_scene.rect_overlaps rect viewport
+        && Lui_focus.chain_visible store id && not (Ui.hidden ui store id) ->
         let clipped = clip_scroll_frame id
-          (Lui_scene.rect_intersect rect
-            (Lui_scene.rect 0. 0. (float !win_w *. !scale_cell)
-              (float !win_h *. !scale_cell))) in
+          (Lui_scene.rect_intersect rect viewport) in
         if Lui_scene.rect_empty clipped then None else Some clipped
     | _ -> None
   in
@@ -3141,14 +3314,41 @@ let () =
   in
   Lui_host.set_vport host vport_of;
   let lazy_fired : (int, unit) Hashtbl.t = Hashtbl.create 64 in
+  let ax_block_edit_cache : (string * (string * string) option) Text_engine.Int_tbl.t = Text_engine.Int_tbl.create 256 in
+  let ax_block_content_nodes : unit Text_engine.Int_tbl.t = Text_engine.Int_tbl.create 128 in
+  let drop_ax_caches id =
+    let drop node =
+      Text_engine.Int_tbl.remove ax_block_edit_cache node;
+      Text_engine.Int_tbl.remove ax_block_content_nodes node
+    in
+    if Lui_store.mem store id then Lui_store.iter_preorder ~root:id store drop
+    else drop id
+  in
   let apply_batch ?event b =
     Host_interaction.note_rect_edits rect_edits store b;
+    Text_engine.note_batch text_engine store b;
+    List.iter (function
+      | Lui_protocol.DropNode id | DetachSubtree id -> drop_ax_caches id
+      | CreateNode (id, _) | CreateExtension (id, _, _) when Lui_store.mem store id ->
+        drop_ax_caches id
+      | _ -> ()) b.Lui_protocol.ops;
     let applied = match event with
       | Some event -> Host_interaction.apply_event_batch host event b
       | None -> Lui_host.apply_batch host b in
     if applied then begin
+      Text_engine.finish_batch text_engine store;
+      List.iter (function
+        | Lui_protocol.SetProp (id, AccessibilityIdentifier, StringValue s) ->
+          if String.starts_with ~prefix:"block-content-" s then
+            Text_engine.Int_tbl.replace ax_block_content_nodes id ()
+          else Text_engine.Int_tbl.remove ax_block_content_nodes id
+        | SetProp (id, AccessibilityIdentifier, _) | RemoveProp (id, AccessibilityIdentifier) ->
+          Text_engine.Int_tbl.remove ax_block_content_nodes id
+        | SetProp (id, DataAttrs, _) | RemoveProp (id, DataAttrs) ->
+          Text_engine.Int_tbl.remove ax_block_edit_cache id
+        | _ -> ()) b.Lui_protocol.ops;
       Host_interaction.update_geometry_nodes
-        ~dropped_scrollable:(Hashtbl.remove painted_scroll_offsets)
+        ~dropped_scrollable:(Text_engine.Int_tbl.remove painted_scroll_offsets)
         geometry_nodes store b;
       Host_interaction.rearm_viewport_rows lazy_fired b;
       Host_images.sync_batch images store b;
@@ -3179,7 +3379,7 @@ let () =
         !Native_embed.current_app;
       (* a set-input-focus request may have queued waiting on a sink
          that this batch just mounted *)
-      Host_requests.flush_pending_focus ();
+      Host_requests.flush_pending_focus ~restore_editor:(not (Host_webviews.has_keyboard_focus webviews));
       Renderer_metrics.record_phase metrics Patch_apply ((perf_s () -. started) *. 1000.)
     end
   in
@@ -3216,8 +3416,32 @@ let () =
     Ui.set_scale ui scale
   in
   let last_titlebar_insets = ref None in
+  let last_maximized = ref false in
+  let last_caption = ref None in
   let emit_titlebar_insets () =
-    if Host_platform.is_macos then begin
+    if windows_caption then begin
+      let flags = Sdl3.Categories.Video.Window.get_flags !win in
+      let dark = !Theme_vars.mode = Lui_theme.Dark in
+      let key = (Int64.logand flags Sdl3.Sdl.(Int64.logor window_fullscreen window_maximized),
+                 !window_size, !scale_cell, !display_scale_cell, dark) in
+      if !last_caption <> Some key then begin
+        let size = if window_is_fullscreen () then Some (0, 0)
+          else windows_caption_size (Sdl.get_window_id !win) dark in
+        Option.iter (fun ((w, h) as pixels) ->
+          last_caption := Some key;
+          caption_pixels := pixels;
+          let length n = int_of_float (Float.ceil (window_to_layout (float n))) in
+          let width = length w and height = length h in
+          Host.enqueue (fun () -> Chrome.set_window_controls (Some (Native {width; height})))) size
+      end
+    end else if custom_titlebar then begin
+      let flags = Sdl3.Categories.Video.Window.get_flags !win in
+      let maximized = Int64.logand flags Sdl3.Sdl.window_maximized <> 0L in
+      if maximized <> !last_maximized then begin
+        last_maximized := maximized;
+        Host.enqueue (fun () -> Chrome.set_window_controls (Some (Drawn maximized)))
+      end
+    end else if Host_platform.is_macos then begin
       let height, left, right =
         native_titlebar_insets (Sdl.get_window_id !win) Chrome.header_height
       in
@@ -3389,6 +3613,8 @@ let () =
   let previous_drag_regions = ref None in
   let hit_cache = Host_interaction.hit_cache () in
   let hit_epoch = ref 0 in
+  let scrolled_deltas = ref [] in
+  let scrolled_epoch = ref (-1) in
   let fitting_hidden = ref Host_interaction.Node_ids.empty in
   let fitting_visibility_changed = ref Host_interaction.Node_ids.empty in
   let take_fitting_visibility_changes () =
@@ -3396,10 +3622,76 @@ let () =
     fitting_visibility_changed := Host_interaction.Node_ids.empty;
     changed
   in
+  let translate_scrolled_rects deltas =
+    let refresh_exact root =
+      Lui_store.iter_preorder ~root store (fun id ->
+        Hashtbl.replace rects id (shifted_rect id))
+    in
+    List.iter (fun (scroll_id, dx, dy) ->
+      if Lui_store.mem store scroll_id then
+        Lui_store.iter_preorder ~root:scroll_id
+          ~descend:(fun id ->
+            id = scroll_id
+            || not (Lui_store.string_prop_equal store id "position" "fixed"
+                    || Lui_store.string_prop_equal store id "position" "sticky"))
+          store (fun id ->
+            if id = scroll_id then ()
+            else if Lui_store.string_prop_equal store id "position" "fixed" then ()
+            else if Lui_store.string_prop_equal store id "position" "sticky" then
+              refresh_exact id
+            else
+              match Hashtbl.find rects id with
+              | r ->
+                  Hashtbl.replace rects id { r with Lui_scene.x = r.x -. dx; y = r.y -. dy }
+              | exception Not_found ->
+                  Hashtbl.replace rects id (shifted_rect id)))
+      deltas
+  in
+  let exact_shift_entry = (true, 0., 0.) in
+  let zero_shift_entry = (false, 0., 0.) in
+  let fast_shift_memo : (bool * float * float) Text_engine.Int_tbl.t = Text_engine.Int_tbl.create 256 in
+  let fast_shifted_rect_fn () =
+    if Ui.overlay_top ui <> 0 || Ui.open_menu ui <> 0 then shifted_rect
+    else begin
+      Text_engine.Int_tbl.clear fast_shift_memo;
+      let rec shift_of id =
+        match Text_engine.Int_tbl.find fast_shift_memo id with
+        | entry -> entry
+        | exception Not_found ->
+            let entry =
+              if Lui_store.string_prop_equal store id "position" "fixed"
+                 || Lui_store.string_prop_equal store id "position" "sticky"
+              then exact_shift_entry
+              else
+                match Lui_store.parent store id with
+                | None -> zero_shift_entry
+                | Some parent ->
+                    let parent_entry = shift_of parent in
+                    let exact, px, py = parent_entry in
+                    if exact then exact_shift_entry
+                    else
+                      let dx = Ui.scroll_offset_x ui parent and dy = Ui.scroll_offset ui parent in
+                      if dx = 0. && dy = 0. then parent_entry
+                      else (false, px +. dx, py +. dy)
+            in
+            Text_engine.Int_tbl.add fast_shift_memo id entry;
+            entry
+      in
+      fun id ->
+        let exact, dx, dy = shift_of id in
+        if exact then shifted_rect id
+        else match Lui_host.layout_rect host id with
+          | None -> Rects.zero
+          | Some r ->
+              if dx = 0. && dy = 0. then r
+              else { r with Lui_scene.x = r.x -. dx; y = r.y -. dy }
+    end
+  in
   let populate_rects () =
     let layout = Lui_store.layout_rev store and invalidations = Lui_host.invalidation_count host in
     let old_layout, old_invalidations, old_scroll = !populate_revision in
-    if old_layout <> layout || old_invalidations <> invalidations then begin
+    let layout_rev_changed = old_layout <> layout || old_invalidations <> invalidations in
+    if layout_rev_changed then begin
       Host_interaction.Node_ids.iter update_scroll_caps geometry_nodes.scrollables;
       let drag_regions = Native_window.drag_regions ~candidates:geometry_nodes.drag_candidates
         ~store ~rect_of:engine_rect
@@ -3412,55 +3704,78 @@ let () =
     let scroll = Ui.scroll_epoch ui in
     let revision = layout, invalidations, scroll in
     let moved = !layout_moves and rebuilt = !layout_rebuilt in
+    let deltas = !scrolled_deltas and deltas_epoch = !scrolled_epoch in
     layout_moves := None;
     layout_rebuilt := false;
-    if !populate_revision <> revision || rebuilt || Hashtbl.length rect_edits > 0
-       || Option.fold ~none:false ~some:(fun table -> Hashtbl.length table > 0) moved then begin
+    scrolled_deltas := [];
+    let has_moves = Option.fold ~none:false ~some:(fun table -> Hashtbl.length table > 0) moved in
+    let layout_changed = layout_rev_changed || rebuilt || Hashtbl.length rect_edits > 0 || has_moves in
+    if !populate_revision <> revision || layout_changed then begin
       populate_revision := revision;
       (match moved with
        | Some moved when not rebuilt && old_scroll = scroll ->
+           let base = fast_shifted_rect_fn () in
            Host_interaction.refresh_changed_rects ~moved ~touched:rect_edits
-             ~store ~base:shifted_rect ~shift:(fun _ -> 0.,0.) rects
+             ~store ~base ~shift:(fun _ -> 0.,0.) rects
+       | Some moved when not rebuilt && old_scroll <> scroll
+                         && deltas_epoch = scroll && Hashtbl.length rects > 0
+                         && (match deltas with [_] -> true | _ -> false) ->
+           translate_scrolled_rects deltas;
+           let base = fast_shifted_rect_fn () in
+           Host_interaction.refresh_changed_rects ~moved ~touched:rect_edits
+             ~store ~base ~shift:(fun _ -> 0.,0.) rects
+       | _ when not layout_changed && old_scroll <> scroll
+                && deltas_epoch = scroll && Hashtbl.length rects > 0
+                && (match deltas with [_] -> true | _ -> false) ->
+           translate_scrolled_rects deltas
        | _ ->
+           let base = fast_shifted_rect_fn () in
            Hashtbl.clear rects;
            Lui_store.iter_preorder store (fun id ->
-             Hashtbl.replace rects id (shifted_rect id)));
+             Hashtbl.replace rects id (base id)));
       Hashtbl.clear rect_edits;
       incr hit_epoch;
-      let module Ids = Host_interaction.Node_ids in
-      let hidden = ref Ids.empty in
-      Lui_store.iter_preorder store (fun id ->
-        if fit_child_hidden id then hidden := Ids.add id !hidden;
-        if Ui.scrollable store id then update_scroll_caps id);
-      let changed = Ids.union (Ids.diff !hidden !fitting_hidden)
-        (Ids.diff !fitting_hidden !hidden) in
-      fitting_hidden := !hidden;
-      fitting_visibility_changed := Ids.union !fitting_visibility_changed changed;
+      if layout_changed then begin
+        if not layout_rev_changed then
+          Host_interaction.Node_ids.iter update_scroll_caps geometry_nodes.scrollables;
+        let module Ids = Host_interaction.Node_ids in
+        let hidden = ref Ids.empty in
+        let rec scan_fit id =
+          if fit_child_hidden id then hidden := Ids.add id !hidden;
+          List.iter (fun child -> scan_fit (Lui_store.node_id child)) (Lui_store.children store id)
+        in
+        Ids.iter (fun container ->
+          List.iter (fun child -> scan_fit (Lui_store.node_id child)) (Lui_store.children store container))
+          geometry_nodes.fit_containers;
+        let changed = Ids.union (Ids.diff !hidden !fitting_hidden)
+          (Ids.diff !fitting_hidden !hidden) in
+        fitting_hidden := !hidden;
+        fitting_visibility_changed := Ids.union !fitting_visibility_changed changed
+      end;
       Ui.notify_layout ui
     end
   in
   let spatial_index () = Host_interaction.hit_index hit_cache
     ~store ~rects ~epoch:!hit_epoch in
-  (* Presence precheck for the pdf/plugin-canvas input owners: both scan a
-     hit path per input event — a full tree walk — even on pages that have
-     neither. Scrolling never touches the store revision, so one scan
-     covers a whole scroll burst. *)
-  let pdf_canvas_presence = ref (-1, false, false) in
-  let pdf_canvas_present () =
+  let point_hit_cache = ref None in
+  let spatial_index_at ~x ~y =
     let revision = Lui_store.revision store in
-    match !pdf_canvas_presence with
-    | cached_rev, pdf, canvas when cached_rev = revision -> pdf, canvas
+    match hit_cache.Host_interaction.hit_snapshot with
+    | Some previous when previous.hit_store == store && previous.hit_rects == rects
+        && previous.hit_revision = revision && previous.hit_epoch = !hit_epoch ->
+        previous.hit_index
     | _ ->
-      let pdf = ref false and canvas = ref false in
-      (try
-         Lui_store.iter_preorder store (fun id ->
-           if Lui_store.kind store id = "extension:logseq-pdf" then pdf := true;
-           if Option.is_some (Lui_query.data_attr store id "data-plugin-canvas-wheel")
-           then canvas := true;
-           if !pdf && !canvas then raise Exit)
-       with Exit -> ());
-      pdf_canvas_presence := (revision, !pdf, !canvas);
-      !pdf, !canvas
+        let key = x, y, !scale_cell, !hit_epoch, revision in
+        match !point_hit_cache with
+        | Some (previous, index) when previous = key -> index
+        | _ ->
+            let index = Host_interaction.point_hit_index ~store ~rects ~x ~y in
+            point_hit_cache := Some (key, index);
+            index
+  in
+  let pdf_canvas_present () =
+    not (Host_interaction.Node_ids.is_empty geometry_nodes.pdf_nodes),
+    not (Host_interaction.Node_ids.is_empty geometry_nodes.canvas_wheel_nodes)
   in
   let component_input = ref false in
   let window_screen_epoch = ref 0 in
@@ -3495,7 +3810,7 @@ let () =
     | _ -> []
   in
   let handle_pdf_key ?key_name input =
-    if not (Host_pdf_viewer.has_viewer ())
+    if not (Host_pdf_viewer.has_viewer ()) || Ui.overlay_top ui <> 0 || Ui.open_menu ui <> 0
        || Keyboard_capture.active ()
        || (current_ime ()).Lui_ime.marked_text <> ""
     then false
@@ -3543,7 +3858,8 @@ let () =
         else Some { axis; cap; pos; edge; thumb; travel; start = travel *. metrics.sm_offset }
   in
   let scrollbar_path x y =
-    hit_path ~spatial:(spatial_index ()) store rects ~x:(x *. !scale_cell) ~y:(y *. !scale_cell)
+    let px = x *. !scale_cell and py = y *. !scale_cell in
+    hit_path ~spatial:(spatial_index_at ~x:px ~y:py) store rects ~x:px ~y:py
   in
   let in_scrollbar_gutter scroll axis edge x y =
     let rec over_control = function
@@ -3584,9 +3900,13 @@ let () =
   (* Component presses and hover must exclude the same gaps between
      wrapped link fragments as the document click dispatcher. *)
   let handle_pointer x y input =
-    let spatial = spatial_index () in
-    let dispatch () = Ui.handle ~spatial ~on_component_input ui store rects input in
-    match snd (pointer_hit ~spatial store rects ~x:(x *. !scale_cell) ~y:(y *. !scale_cell)) with
+    let px = x *. !scale_cell and py = y *. !scale_cell in
+    let spatial = spatial_index_at ~x:px ~y:py in
+    let path, filter = pointer_hit ~spatial store rects ~x:px ~y:py in
+    let dispatch () =
+      Host_interaction.handle_menu_pointer ui store path input (fun () ->
+        Ui.handle ~spatial ~on_component_input ui store rects input) in
+    match filter with
     | None -> dispatch ()
     | Some hidden ->
         set_visibility hidden;
@@ -3623,6 +3943,39 @@ let () =
              Some (scrollbar_apply scroll grab x y))
     | _ -> None
   in
+  let focus_tool id =
+    Option.iter (fun pane -> Host.enqueue (fun () ->
+      Option.iter (fun st -> Layout_state.focus st pane) !Layout_state.st_ref))
+      (Lui_store.int_prop store id "leaf-id")
+  in
+  let pane_drop ~x ~y content =
+    let path = hit_path ~spatial:(spatial_index ()) store rects
+      ~x:(x *. !scale_cell) ~y:(y *. !scale_cell) in
+    let attr id name = Option.bind (Lui_query.data_attr store id name)
+      (function "" -> None | value -> Some value) in
+    let pane = List.find_map (fun id ->
+      Option.bind (attr id Pane_driver.pane_attr) int_of_string_opt) path in
+    let destination = List.find_map (fun id ->
+      match attr id "data-parentblockid", attr id "data-containerid", attr id "data-page-uuid" with
+      | Some parent, _, _ -> Some (parent, false)
+      | _, Some block, _ -> Some (block, true)
+      | _, _, Some page -> Some (page, false)
+      | _ -> None) path in
+    let canvas = List.exists (fun id ->
+      has_class store id "ls-pane-scroll" ||
+      Lui_store.string_prop store id "accessibility-identifier" = Some "main-content-container") path in
+    match pane with
+    | Some pane when (Option.is_some destination || canvas)
+                     && Native_embed.enqueue_pane_drop ~pane destination content ->
+        Host_webviews.clear_focus webviews;
+        Ui.set_focused ui store 0;
+        true
+    | _ -> false
+  in
+  Callback.register "logseq_pane_drop" (fun (window_id, x, y, image, data, url) ->
+    window_id = Sdl.get_window_id !win &&
+    pane_drop ~x:(window_to_layout x) ~y:(window_to_layout y)
+      (if image then `Png data else `Text (data, Some url)));
   let handle_input_without_scrollbar input =
     (match input with
      | Input.Button_down (_, _, Input.Left, _, _) ->
@@ -3673,7 +4026,25 @@ let () =
              input
          | _ -> false)
       in
-      if pdf_owned || Option.is_some media_actions then begin
+      let terminal_owned, terminal_actions =
+        if Ui.open_menu ui <> 0 || Ui.overlay_top ui <> 0 then false, [] else
+        Host_terminal.handle_input store ~scale:!scale_cell
+          ~drop:(fun ~x ~y text -> ignore (pane_drop ~x ~y (`Text (text, None))))
+          ~rect_of:shifted_rect
+          ~hit_path:(fun ~x ~y -> hit_path ~spatial:(spatial_index ()) store rects ~x ~y)
+          ~focused:(Ui.focused ui)
+          ~focus:(fun id ->
+            let moved = id <> Ui.focused ui in
+            focus_tool id;
+            Ui.set_focused ui store id;
+            if moved then [ Focus_changed id ] else [])
+          input
+      in
+      if terminal_owned then begin
+        component_input := true;
+        invalidate_component_paint ();
+        terminal_actions
+      end else if pdf_owned || Option.is_some media_actions then begin
         component_input := true;
         invalidate_component_paint ();
         match media_actions, input with
@@ -3727,8 +4098,8 @@ let () =
       | Input.Key_down (key, mods, false) when selection_bar_owns_escape key mods ->
           (* The selection action bar is app-controlled chrome, not a modal
              overlay: unmodified Escape belongs to the outliner document
-             handler so the first press hides the bar and the next clears
-             the selection. Reserve repeats with that same physical press. *)
+             handler, which clears the selection and hides the bar. Reserve
+             repeats with that same physical press. *)
           Hashtbl.replace overlay_key_releases key ();
           []
       | Input.Key_down _ when Keyboard_capture.active () -> []
@@ -3768,15 +4139,19 @@ let () =
       | Input.Button_down (x, y, _, _, _) | Input.Button_up (x, y, _, _) ->
         handle_pointer x y input
       | Input.Wheel _ | Input.Wheel_mods _ ->
-        Ui.handle ~spatial:(spatial_index ()) ~on_component_input ui store rects input
+        let x, y = Ui.pointer ui in
+        let spatial = spatial_index_at ~x:(x *. !scale_cell) ~y:(y *. !scale_cell) in
+        Ui.handle ~spatial ~on_component_input ui store rects input
       | Input.Key_down (key, _, true) when Hashtbl.mem overlay_key_releases key ->
         on_component_input ();
         []
       | Input.Key_down (key, mods, repeat) ->
         if not repeat then Hashtbl.remove overlay_key_releases key;
         let overlay = Ui.overlay_top ui in
+        let focused = Ui.focused ui in
+        let is_code_editor = Text_engine.is_code_editor store focused in
         let code_key =
-          Text_engine.is_code_editor store (Ui.focused ui)
+          is_code_editor
           && match key with
              | Input.Return -> not (mods.Input.ctrl || mods.Input.meta || mods.Input.alt)
              | Input.Backspace | Input.Delete
@@ -3786,6 +4161,10 @@ let () =
                  (mods.Input.ctrl || mods.Input.meta) && not mods.Input.alt
              | _ -> false
         in
+        if key = Input.Escape then
+          Ui.set_escape_blurs_focus ui
+            (mods = Input.mods_none && is_code_editor
+             && Lui_store.bool_prop store focused "submit-on-blur");
         let actions = Ui.handle ~on_component_input ui store rects input in
         (* The action can dismiss the overlay and restore editor focus before
            the physical key is released. Keep the activation with the overlay. *)
@@ -3821,7 +4200,14 @@ let () =
       []
     end else match handle_scrollbar_input input with
     | Some actions -> actions
-    | None -> handle_input_without_scrollbar input
+    | None ->
+        let keyboard = Ui.keyboard_input ui in
+        let actions = handle_input_without_scrollbar input in
+        (* The input method can change without moving focus or the hover target. *)
+        if keyboard <> Ui.keyboard_input ui
+           && Host_interaction.property_menu_trigger store (Ui.focused ui)
+        then repaint_node (Ui.focused ui);
+        actions
   in
   (* Swift spine contract stand-in: the Swift host fires "lazy-mount"
      on row spacers scrolling into view and "virt-end" when a virt list
@@ -3913,7 +4299,7 @@ let () =
   in
   let text_input = Native_window.text_input !win in
   let webview_ime_area = ref None in
-  let request_text_input ~host_enabled =
+  let request_text_input id ~editable =
     match Host_webviews.text_input_area webviews with
     | Some ((x, y, w, h) as area, secure) ->
       if !webview_ime_area <> Some area then begin
@@ -3923,30 +4309,45 @@ let () =
       Native_window.request_text_input ~secure text_input true
     | None ->
       webview_ime_area := None;
+      let host_enabled = editable || Host_terminal.is_terminal store id || Ui.menu_input_active ui store in
       Native_window.request_text_input text_input
         (host_enabled && not (Host_webviews.has_keyboard_focus webviews))
   in
   let focused_text_input id =
+    if id <> 0 then Host_webviews.clear_focus webviews;
     let editable = id <> 0 && Lui_store.mem store id
                    && text_entry (Lui_store.kind store id) in
-    let on = editable || Ui.menu_input_active ui store in
-    request_text_input ~host_enabled:on;
+    request_text_input id ~editable;
     if editable then set_ime_rect (Rects.get rects id)
   in
   let quit = ref false in
-  let quit_preparing = ref false in
-  let quit_requested = ref false in
-  let request_quit () = quit_requested := true in
-  let prepare_quit () =
-    quit_requested := false;
-    if not !quit_preparing then begin
-      quit_preparing := true;
+  let close_preparing = ref false in
+  let close_request = ref None in
+  let request_quit () = close_request := Some `Quit in
+  let request_close () =
+    if !close_request = None then
+      close_request := Some (if keep_running_on_close then `Hide else `Quit)
+  in
+  let prepare_close () =
+    if not !close_preparing then begin
+      close_preparing := true;
       Host.enqueue (fun () ->
         ignore
           (Native_embed.prepare_window_close ()
-           |> Js.Promise.then_ (fun () -> quit := true; Js.Promise.resolve ())
+           |> Js.Promise.then_ (fun () ->
+                (* An explicit quit can supersede a close while saves drain. *)
+                (match !close_request with
+                 | Some `Quit -> quit := true
+                 (* Each workspace window has its own process. Let AppKit
+                    restore this window when the user opens the app again. *)
+                 | Some `Hide -> native_app_op 1
+                 | None -> assert false);
+                close_request := None;
+                close_preparing := false;
+                Js.Promise.resolve ())
            |> Js.Promise.catch (fun error ->
-                quit_preparing := false;
+                close_request := None;
+                close_preparing := false;
                 warn "Window close preparation failed: %s" (Printexc.to_string error);
                 if capture_window then begin
                   if not (Dialogs_state.is_open "quick-add") then
@@ -3990,6 +4391,46 @@ let () =
   let captured_pointer = ref None in
   let pointer_capture_enabled node =
     Lui_store.bool_prop store node "pointer-capture" in
+  let browser_part id =
+    match Lui_store.string_prop store id "accessibility-identifier" with
+    | Some name when String.starts_with ~prefix:"browser-" name ->
+      (match String.split_on_char '-' name with
+       | ["browser"; leaf; part] -> Option.map (fun id -> id, part) (int_of_string_opt leaf)
+       | _ -> None)
+    | _ -> None
+  in
+  let address_focus = ref None in
+  let rec chat_target node =
+    if node = 0 then None else
+    match Lui_query.data_attr store node "data-chat-pane" with
+    | Some id -> int_of_string_opt id
+    | None -> Option.bind (Lui_store.parent store node) chat_target
+  in
+  let chat_draft () =
+    let focus = Ui.focused ui in
+    match chat_target focus with
+    | Some id when Lui_store.string_prop store focus "accessibility-identifier"
+                   <> Some (Printf.sprintf "chats-%d-draft" id) -> None
+    | target -> target
+  in
+  let paste_to_chat () =
+    match chat_draft () with
+    | None -> false
+    | Some id ->
+        let paths = if Sys.win32 then Host_requests.windows_clipboard_paths ()
+          else if Host_platform.platform_code = 4 then Host_requests.linux_clipboard_paths ()
+          else [] in
+        match paths with
+        | _ :: _ ->
+            Host.enqueue (fun () ->
+              Chats_host.confirm_paths id ~open_file:Host_requests.open_confirmed_path paths);
+            true
+        | [] ->
+            let files = if Host_platform.is_macos then clipboard_files ()
+              else Option.to_list (Host_requests.clipboard_image ()) in
+            if files <> [] then Host.enqueue (fun () -> Chats_host.deliver id files);
+            files <> []
+  in
   let rec apply_action = function
     | Dispatch ev ->
       (* LUI pointer details are window-space logical positions. Plugin
@@ -4137,9 +4578,12 @@ let () =
          warn "dispatch rejected event: %s" msg)
     | Clipboard_write s -> ignore (Lui_shell.clipboard_write s)
     | Paste_request ->
-      (match Lui_shell.clipboard_read () with
+      if not (paste_to_chat ()) then (match Lui_shell.clipboard_read () with
        | Some s ->
-         apply_actions (handle_input (Input.Paste s))
+         (match Option.bind (chat_draft ()) (fun id ->
+           Option.map (fun file -> id, file) (Chats_draft.pasted s)) with
+          | Some (id, file) -> Host.enqueue (fun () -> Chats_host.deliver_files id [file])
+          | None -> apply_actions (handle_input (Input.Paste s)))
        | None -> ())
     | Resize_host _ ->
       let dw, dh = drawable () in
@@ -4161,7 +4605,21 @@ let () =
     | Focus_changed id ->
       if !video_timeline_focus <> Some id then video_timeline_focus := None;
       Dom_ext.note_active_node id;
-      focused_text_input id
+      focused_text_input id;
+      let address = match browser_part id with
+        | Some (_, "address") -> Lui_store.parent store id
+        | _ -> None in
+      if address <> !address_focus then begin
+        let previous = !address_focus in
+        address_focus := address;
+        let notify within row =
+          let event = Lui_protocol.FocusWithinChanged (row, within) in
+          if Lui_store.mem store row && Lui_query.event_supported store row event then
+            apply_action (Dispatch event)
+        in
+        Option.iter (notify false) previous;
+        Option.iter (notify true) address
+      end
     | Ime_rect r -> set_ime_rect r
     | Quit -> request_quit ()
   and apply_actions acts = List.iter apply_action acts
@@ -4179,6 +4637,22 @@ let () =
     Native_embed.platform_event ("window-size\n" ^ body);
     push_titlebar_insets ()
   in
+  let browser_control leaf name =
+    Lui_store.find_identifier store (Printf.sprintf "browser-%d-%s" leaf name)
+  in
+  let focus_page leaf =
+    if Host_webviews.focus_page webviews leaf then begin
+      Ui.set_focused ui store 0;
+      apply_action (Focus_changed 0);
+      true
+    end else false
+  in
+  (* A blank pane creates its web view during paint. Consume the request
+     exactly once, before a later navigation event could steal focus. *)
+  let pending_page = ref None in
+  Browser_pane.request_page_focus := (fun leaf ->
+    pending_page := Some (leaf, Ui.focused ui);
+    host_req_repaint := true);
   (* ---- DOM document events ------------------------------------------
 
      The app also registers DOM-style listeners through
@@ -4281,8 +4755,9 @@ let () =
   in
   let dom_hit_path ?spatial ~x ~y () =
     let s = !scale_cell in
-    let spatial = match spatial with Some index -> index | None -> spatial_index () in
-    hit_path ~spatial store rects ~x:(x *. s) ~y:(y *. s)
+    let px = x *. s and py = y *. s in
+    let spatial = match spatial with Some index -> index | None -> spatial_index_at ~x:px ~y:py in
+    hit_path ~spatial store rects ~x:px ~y:py
   in
   let dom_hit ?spatial ~x ~y () =
     match dom_hit_path ?spatial ~x ~y () with
@@ -4329,12 +4804,24 @@ let () =
      1 middle, 2 right — map through Input.mouse_button. *)
   let input_state = Native_window.input_state ~keymod:(Sdl.get_mod_state ()) ~mac:Host_platform.is_macos in
   let dom_buttons = ref 0 in
+  (* DOM button delivery can be owned by an editor, media control, terminal,
+     PDF, webview or another component. Keep the pre-dispatch button mask
+     separately so geometry-triggered hover can tell that the physical
+     pointer is still captured by any of those owners. *)
+  let input_buttons = ref 0 in
   let dom_button_bit (b : Input.mouse_button) =
     match b with
     | Input.Left -> 1
     | Input.Right -> 2
     | Input.Middle -> 4
     | Input.Other n -> 1 lsl (n - 1)
+  in
+  let note_input_button_state = function
+    | Input.Button_down (_, _, button, _, _) ->
+        input_buttons := !input_buttons lor dom_button_bit button
+    | Input.Button_up (_, _, button, _) ->
+        input_buttons := !input_buttons land lnot (dom_button_bit button)
+    | _ -> ()
   in
   let dom_down = ref None in
   let dom_down_clicks = ref 0 in
@@ -4374,7 +4861,9 @@ let () =
     let r = shifted_rect id in (r.x +. r.w /. 2.) /. !scale_cell);
   let selected_text ?at ?copy () =
     let at = Option.map (fun (x, y) -> x *. !scale_cell, y *. !scale_cell) at in
-    Option.bind !read_selection (Text_engine.read_text ?at ?copy text_engine shifted_rect)
+    if at = None && Host_terminal.is_terminal store (Ui.focused ui) then
+      Host_terminal.selection_text store (Ui.focused ui)
+    else Option.bind !read_selection (Text_engine.read_text ?at ?copy text_engine shifted_rect)
   in
   let editor_selection_at ~x ~y =
     let ( let* ) = Option.bind in
@@ -4390,7 +4879,7 @@ let () =
       Lui_scene.rect_contains rect (x *. !scale_cell -. ctx.ox) (y *. !scale_cell -. ctx.oy)
     in
     if List.exists hit (Host_requests.selection_rects env ctx (lo, hi))
-    then Some (String.sub model.source lo (hi - lo))
+    then Some (sink, bid, String.sub model.source lo (hi - lo))
     else None
   in
   let repaint_selection selection =
@@ -4453,15 +4942,17 @@ let () =
     let host_drag = btn = Input.Left
       && (!scrollbar_drag <> None || Ui.resizing_split ui) in
     if btn = Input.Left && clicks = 1 && mods = Input.mods_none && not host_drag
-       && List.exists (fun id -> has_class id "block-content") path
        && not (List.exists (fun id ->
          Host_interaction.window_control store id || Lui_store.kind store id = "link") path)
     then begin
-      let title = List.find_opt (fun id ->
-        has_class id "block-title-wrap" || has_class id "block-body") path in
-      read_selection := Option.bind title (fun id ->
-        Text_engine.read_press text_engine id shifted_rect
-          ~x:(x *. !scale_cell) ~y:(y *. !scale_cell))
+      let surface =
+        if List.exists (fun id -> has_class id "block-content") path then
+          List.find_opt (fun id ->
+            has_class id "block-title-wrap" || has_class id "block-body") path
+        else List.find_opt (fun id -> has_class id "lui-toast-body") path in
+      Option.iter (fun id ->
+        read_selection := Text_engine.read_press text_engine id shifted_rect
+          ~x:(x *. !scale_cell) ~y:(y *. !scale_cell)) surface
     end;
     dom_down := if host_drag then None else Some (btn, node);
     dom_down_clicks := clicks;
@@ -4498,6 +4989,112 @@ let () =
       (pointer_fields ~x ~y ~button ~buttons:!dom_buttons ~mods
          ~extra:(("detail", "0") :: if host_drag then ["hostDrag", "true"] else []))
   in
+  let clipboard_default ~block_editor ~target ~windows_clipboard_insert clipboard_action =
+    let standalone =
+      match clipboard_action with
+      | Some action when block_editor && target = Ui.focused ui ->
+          Native_embed.standalone_clipboard target action
+            ~read:Lui_shell.clipboard_read ~write:Lui_shell.clipboard_write
+      | _ -> None
+    in
+    (match standalone, clipboard_action with
+     | Some patches, _ -> apply_patches patches
+     | None, Some `Copy ->
+         (* Ctrl+Insert at a collapsed caret must not copy a block reference. *)
+         if not windows_clipboard_insert ||
+            Option.exists (fun editing -> Edit_model.has_selection editing.Editor_state.model)
+              (Editor_state.editing ())
+         then emit_dom "copy" target []
+     | None, Some `Cut -> emit_dom "cut" target []
+     | None, Some `Paste ->
+         let text =
+           Option.value (Lui_shell.clipboard_read ()) ~default:""
+         in
+         let items = ["text/plain", text] in
+         let items = match Lui_shell.clipboard_read_format "text/html" with
+           | Some html -> items @ ["text/html", html]
+           | None -> items in
+         let items = match Lui_shell.clipboard_read_format "application/logseq" with
+           | Some logseq -> items @ ["application/logseq", logseq]
+           | None -> items in
+         if Host_platform.platform_code = 4 && block_editor
+         then
+           (match Host_requests.linux_clipboard_paths () with
+            | [] ->
+                let files = Option.to_list (Host_requests.clipboard_image ()) in
+                emit_clipboard_paste target (Ui_dom_native.mime_clipboard_data ~files items)
+            | paths ->
+                Host.enqueue (fun () ->
+                  if Option.is_some (Editor_state.editing ()) then
+                    Option.iter (fun upload ->
+                      Asset_dom.confirm_clipboard_paths ~upload
+                        ~prepare:Host_requests.prepare_confirmed_clipboard_file paths)
+                      (Editor_actions.capture_asset_upload ())))
+         else if Sys.win32 && block_editor then
+           (match Host_requests.windows_clipboard_paths () with
+            | [] ->
+                let files = Option.to_list (Host_requests.clipboard_image ()) in
+                emit_clipboard_paste target (Ui_dom_native.mime_clipboard_data ~files items)
+            | paths ->
+                Host.enqueue (fun () ->
+                  if Option.is_some (Editor_state.editing ()) then
+                    Option.iter (fun upload ->
+                      Asset_dom.confirm_clipboard_paths ~upload
+                        ~prepare:Host_requests.prepare_confirmed_clipboard_file paths)
+                      (Editor_actions.capture_asset_upload ())))
+         else
+           let files =
+             if Host_platform.is_macos && Option.is_some (Editor_state.editing ())
+             then clipboard_files () else []
+           in
+           emit_clipboard_paste target (Ui_dom_native.mime_clipboard_data ~files items)
+     | None, None -> ())
+  in
+  let run_selection_action scancode ~copy_text ~editor =
+    let copy () = ignore (Lui_shell.clipboard_write copy_text) in
+    let select_all () = match editor with
+      | None -> !Platform.select_all_text ()
+      | Some (sink, bid) ->
+          apply_patches (Native_embed.update_editor_model ~sink ~typing:false bid Edit_model.select_all) in
+    Native_window.selection_action scancode ~copy ~select_all
+      ~clipboard:(fun action -> Option.iter (fun (target, _) ->
+          clipboard_default ~block_editor:true ~target ~windows_clipboard_insert:false
+            (Some action)) editor)
+  in
+  let pending_selection_menu = ref None in
+  let cancel_selection_menu () =
+    if Host_platform.cancel_selection_menu () then pending_selection_menu := None
+  in
+  let poll_selection_menu () =
+    match Host_platform.poll_selection_menu () with
+    | action when action > 0 ->
+        Option.iter
+          (fun (copy_text, editor) -> run_selection_action action ~copy_text ~editor)
+          !pending_selection_menu;
+        pending_selection_menu := None
+    | -2 -> pending_selection_menu := None
+    | _ -> ()
+  in
+  let selection_menu ~x ~y ~text ~editor =
+    let editing = Option.is_some editor in
+    let appkit () =
+      let scale = !scale_cell /. !backing_scale in
+      if native_text_menu (Sdl.get_window_id !win) (x *. scale) (y *. scale) text ~editing
+      then Sdl.Scancode.c else 0 in
+    let items = Native_window.selection_items ~editing ~label:I18n.t in
+    let copy_text =
+      if editing then text
+      else Option.value (selected_text ~copy:true ()) ~default:text
+    in
+    match Host_platform.start_selection_menu ~appkit items with
+    | Host_platform.Selection_menu_unavailable -> false
+    | Host_platform.Selection_menu_started ->
+        pending_selection_menu := Some (copy_text, editor);
+        true
+    | Host_platform.Selection_menu_chosen scancode ->
+        run_selection_action scancode ~copy_text ~editor;
+        true
+  in
   let on_dom_button_up ~x ~y ~btn ~mods =
     if btn = Input.Left then cancel_captured_pointer ();
     let node = dom_hit ~x ~y () in
@@ -4523,21 +5120,14 @@ let () =
      | Input.Middle when node <> 0 && !dom_down = Some (btn, node) ->
          emit_dom "auxclick" node (fields ~detail:1)
      | Input.Right ->
-         let read = selected_text ~at:(x, y) () in
-         if read = None then clear_read_selection ();
-         let selection =
-           if not Host_platform.is_macos then None
-           else match read with Some _ -> read | None -> editor_selection_at ~x ~y
-         in
-         (match selection with
-          | Some text ->
-              let scale = !scale_cell /. !backing_scale in
-              let editing = Option.is_none read in
-              if native_text_menu (Sdl.get_window_id !win) (x *. scale) (y *. scale)
-                   text ~editing then
-                let content = if editing then Some text else selected_text ~copy:true () in
-                Option.iter (fun value -> ignore (Lui_shell.clipboard_write value)) content
-          | None -> emit_dom_context_menu node ~x ~y ~mods)
+         let handled = match selected_text ~at:(x, y) () with
+           | Some text -> selection_menu ~x ~y ~text ~editor:None
+           | None ->
+               clear_read_selection ();
+               Option.exists (fun (sink, bid, text) ->
+                 selection_menu ~x ~y ~text ~editor:(Some (sink, bid)))
+                 (editor_selection_at ~x ~y) in
+         if not handled then emit_dom_context_menu node ~x ~y ~mods
      | _ -> ());
     dom_down := None;
     dom_down_clicks := 0
@@ -4630,37 +5220,45 @@ let () =
   (* Cursor changes only on the next motion. A modal (search) that
      closes under a still pointer otherwise leaves the I-beam stuck
      until the mouse moves. Re-hit after each layout. *)
-  let last_ptr : (float * float) option ref = ref None in
+  (* Geometry refresh must use the physical window point with the conversion
+     ratio current at that frame. Layout coordinates captured before a zoom or
+     display-scale change would silently hit-test to its right/below. Edge
+     scroll re-enters DOM motion with logical coordinates, so only genuine
+     window motion updates this cache. *)
+  let last_window_ptr : (float * float) option ref = ref None in
+  let note_window_motion x y = last_window_ptr := Some (x, y) in
   let previous_cursor_query = ref None in
+  let hover_hit_epoch = ref (-1) in
+  let hover_rehit_idle () =
+    !input_buttons = 0 && !dom_buttons = 0 && Ui.pressed ui = 0
+    && Option.is_none !captured_pointer && Option.is_none !scrollbar_drag
+    && Option.is_none editor_pointer.drag
+    && not (Ui.drag_active ui) && not (Ui.resizing_split ui)
+  in
   let refresh_cursor () =
-    match !last_ptr with
-    | Some (x, y) ->
+    match !last_window_ptr with
+    | Some (window_x, window_y) ->
+      let x = window_to_layout window_x and y = window_to_layout window_y in
       let query = x, y, !scale_cell, !hit_epoch, Lui_store.revision store,
         Ui.resizing_split ui, cursor_shift () in
       if !previous_cursor_query <> Some query then begin
         previous_cursor_query := Some query;
-        let spatial = Host_interaction.point_hit_index ~store ~rects
-          ~x:(x *. !scale_cell) ~y:(y *. !scale_cell) in
+        let spatial = spatial_index_at ~x:(x *. !scale_cell) ~y:(y *. !scale_cell) in
         let target = dom_hit ~spatial ~x ~y () in
-        update_cursor target;
-        (* Zooming into a block reuses its row at a new position. Refresh
-           the retained hover path when the bullet moves off the pointer. *)
-        let hovered = Ui.hovered ui in
-        if hovered <> 0 && hovered <> target && Ui.pressed ui = 0 && not (Ui.drag_active ui)
-           && Lui_store.mem store hovered then begin
-          let rec on_bullet id =
-            match Lui_store.string_prop store id "style-class" with
-            | Some cls when String.starts_with ~prefix:"bullet-container" cls -> true
-            | _ -> Option.exists on_bullet (Lui_store.parent store id)
-          in
-          if on_bullet hovered then
-            apply_actions (handle_pointer x y (Input.Move (x, y)))
-        end
+        update_cursor target
+      end;
+      (* Hover follows geometry, not only hardware motion: closing a tab or
+         scrolling can move another target under a stationary pointer. Re-enter
+         the logical move path once for each published hit epoch. This is not a
+         DOM mousemove, and it stays pending while a button, drag, selection,
+         capture or split owns the pointer. *)
+      if !hover_hit_epoch <> !hit_epoch && hover_rehit_idle () then begin
+        hover_hit_epoch := !hit_epoch;
+        apply_actions (handle_input (Input.Move (x, y)))
       end
     | None -> ()
   in
   let on_dom_motion ~x ~y ~rx ~ry ~mods =
-    last_ptr := Some (x, y);
     let node = dom_hit ~x ~y () in
     Option.iter (fun (captured, _) ->
       if Lui_store.mem store captured && pointer_capture_enabled captured then begin
@@ -4687,13 +5285,30 @@ let () =
     in
     if not skip then begin
       last_move_emit := (node, now);
-      let fields =
-        pointer_fields ~x ~y ~button:0 ~buttons:!dom_buttons ~mods
-          ~extra:[ ("movementX", Native_embed.json_number rx)
-                 ; ("movementY", Native_embed.json_number ry) ]
+      let base =
+        [ ("clientX", Js.Json.JNumber x)
+        ; ("clientY", Js.Json.JNumber y)
+        ; ("button", Js.Json.JNumber 0.)
+        ; ("buttons", Js.Json.JNumber (float_of_int !dom_buttons))
+        ; ("shiftKey", Js.Json.JBoolean mods.Input.shift)
+        ; ("metaKey", Js.Json.JBoolean mods.Input.meta)
+        ; ("ctrlKey", Js.Json.JBoolean mods.Input.ctrl)
+        ; ("altKey", Js.Json.JBoolean mods.Input.alt)
+        ; ("movementX", Js.Json.JNumber rx)
+        ; ("movementY", Js.Json.JNumber ry) ]
       in
-      emit_dom "mousemove" node fields;
-      emit_dom "pointermove" node fields
+      let fields =
+        if node > 0 then ("nodeId", Js.Json.JNumber (float_of_int node)) :: base
+        else base
+      in
+      let fields =
+        match dom_target node with
+        | Some target -> fields @ [ ("target", target) ]
+        | None -> fields
+      in
+      let payload = Js.Json.JObject fields in
+      Native_embed.enqueue_platform_event "mousemove" payload;
+      Native_embed.enqueue_platform_event "pointermove" payload
     end
   in
   (* DOM KeyboardEvent.key/code for SDL scancodes. `key` is the
@@ -4774,6 +5389,83 @@ let () =
         match unshifted_char sc with
         | Some c -> String.make 1 c
         | None -> named_dom_key sc)
+  in
+  let focus_browser_control id =
+    Ui.set_focused ~kbd:true ui store id;
+    if Ui.focused ui <> id then false else begin
+      apply_action (Focus_changed id);
+      apply_actions (Ui.store_changed ui store);
+      true
+    end
+  in
+  let focus_address leaf =
+    Option.exists (fun id ->
+      focus_browser_control id && begin
+        apply_actions (Ui.set_selection ui store id ~anchor:0 ~caret:(String.length (Ui.shadow ui)));
+        true
+      end) (browser_control leaf "address")
+  in
+  let focus_navigation_button leaf ~focused ~backwards =
+    let buttons = List.filter_map (browser_control leaf) ["back"; "forward"; "reload"]
+      |> List.filter (Lui_query.node_enabled store) in
+    let order = if backwards then List.rev buttons else buttons in
+    let rec next = function
+      | current :: id :: _ when current = focused -> Some id
+      | _ :: rest -> next rest
+      | [] -> List.nth_opt order 0
+    in
+    Option.exists focus_browser_control (next order)
+  in
+  let before_page leaf =
+    match browser_control leaf "retry" with
+    | Some retry -> focus_browser_control retry
+    | None -> focus_address leaf
+  in
+  let browser_key ~injected input =
+    match input with
+    | Some (Input.Key_down (key, mods, _))
+      when not mods.alt && Ui.overlay_top ui = 0 && Ui.open_menu ui = 0
+        && not (Keyboard_capture.active ()) && Ui.marked ui = "" ->
+      let focused = Ui.focused ui in
+      let control = browser_part focused in
+      let page = match webviews.focused with
+        | Some state when focused = 0 -> Option.map snd state.browser_token
+        | _ -> None in
+      (match key, control with
+       | Input.Other sc, _ when not mods.shift && dom_key sc = "l" &&
+           (if Host_platform.is_macos then mods.meta && not mods.ctrl else mods.ctrl && not mods.meta) ->
+         (match control, page with
+          | Some (leaf, _), _ | _, Some leaf -> focus_address leaf
+          | None, None when focused = 0 && not (Host_webviews.has_keyboard_focus webviews) ->
+            Option.exists (fun st ->
+              let leaf = Layout_state.leaf_of_focus st in
+              Option.is_some (browser_control leaf "retry") && focus_address leaf)
+              !Layout_state.st_ref
+          | _ -> false)
+       | _ when mods.meta || mods.ctrl -> false
+       | Input.Escape, Some (leaf, "address") when not mods.shift ->
+         if not (focus_page leaf) then begin
+           (* With no document, restore the empty field and keep editing. *)
+           Option.iter (fun row -> apply_action (Dispatch (FocusWithinChanged (row, true)))) !address_focus;
+           apply_actions (Ui.store_changed ui store)
+         end;
+         true
+       | Input.Tab, None when mods.shift ->
+         (injected || not Host_platform.is_macos) && Option.exists before_page page
+       | Input.Tab, Some (leaf, "retry") ->
+         if mods.shift then focus_address leaf else focus_page leaf
+       | Input.Tab, Some (leaf, "address") ->
+         if mods.shift then focus_navigation_button leaf ~focused ~backwards:false
+         else (match browser_control leaf "retry" with
+           | Some retry -> focus_browser_control retry
+           | None -> focus_page leaf)
+       | Input.Tab, Some (leaf, ("back" | "forward" | "reload")) when not mods.shift ->
+         focus_address leaf
+       | (Input.Arrow_left | Arrow_right), Some (leaf, ("back" | "forward" | "reload"))
+           when not mods.shift ->
+         focus_navigation_button leaf ~focused ~backwards:(key = Input.Arrow_left)
+       | _ -> false)
+    | _ -> false
   in
   let dom_code sc =
     match sc with
@@ -4929,12 +5621,15 @@ let () =
         | Some "cp__cmdk-search-only-clear" -> key = Input.Return
         | _ -> false)
   in
-  let search_field_key key =
+  let search_field_key key mods =
     match key with
-    | Input.Escape | Input.Return ->
+    | Input.Escape | Input.Return | Input.Arrow_up | Input.Arrow_down
+    | Input.Arrow_left | Input.Arrow_right ->
         (match Lui_query.data_attr store (dom_key_target ()) "data-search-keys" with
          | Some "escape" -> key = Input.Escape
-         | Some "escape-enter" -> true
+         | Some "escape-enter" -> key = Input.Escape || key = Input.Return
+         | Some "grid" -> key <> Input.Escape &&
+             not (mods.Input.ctrl || mods.meta || mods.alt || mods.shift)
          | _ -> false)
     | _ -> false
   in
@@ -4984,14 +5679,24 @@ let () =
        native search field and dialog defaults. Keymap search and Handbook
        panel targets own staged Escape in their shared handlers before the
        native input or overlay default. *)
+    else if Host_terminal.is_terminal store (Ui.focused ui)
+            && Ui.open_menu ui = 0 && Ui.overlay_top ui = 0
+            && not (mods.Input.meta || (mods.ctrl && mods.alt) || (mods.ctrl && key = Input.Tab))
+    then false
     else if cmdk_activation key || sidebar_search_keydown key mods
-            || focused_editor_escape key mods || search_field_key key
+            || focused_editor_escape key mods || search_field_key key mods
             || handbook_escape key || move_block_key key mods then true
+    else if Shortcut_key.context_menu
+      ~key:(match key with Input.Other code -> dom_key code | _ -> "")
+      ~alt:mods.Input.alt ~shift:mods.Input.shift ~meta:mods.Input.meta ~ctrl:mods.Input.ctrl
+    then true
     (* Give the configured tab shortcuts a chance to prevent native focus traversal. *)
     else if key = Input.Tab && mods.Input.ctrl && not (mods.Input.alt || mods.Input.meta)
     then not (Settings_window.is_child || capture_window) && Ui.overlay_top ui = 0
          && Native_embed.with_entry_lock (fun () ->
            Editor_keys.modified_tab_chord ~shift:mods.Input.shift)
+    else if (key = Input.Arrow_left || key = Input.Arrow_right) && mods.Input.alt
+            && (if Host_platform.is_macos then mods.meta else mods.ctrl) then true
     else if mods.Input.ctrl || mods.Input.meta || mods.Input.alt
        || block_context_menu_editable_focus ()
     then false
@@ -5060,6 +5765,12 @@ let () =
     let recording = Keyboard_capture.active () in
     let mods = mods_of_keymod keymod in
     let target = dom_key_target () in
+    let overlay = Ui.overlay_top ui in
+    let target = match key with
+      | Input.Arrow_left | Arrow_right | Arrow_up | Arrow_down | Home | End | Page_up | Page_down
+        when overlay <> 0 && Ui.open_menu ui = 0 && not (selection_bar_chrome_active ())
+          && not (Lui_query.in_scope store ~scope:overlay target) -> overlay
+      | _ -> target in
     let primary_shortcut =
       if Host_platform.is_macos then mods.Input.meta && not mods.Input.ctrl
       else mods.Input.ctrl && not mods.Input.meta
@@ -5230,65 +5941,7 @@ let () =
         false
       end in
       if not prevented then
-        let standalone =
-          match clipboard_action with
-          | Some action when block_editor && target = Ui.focused ui ->
-              Native_embed.standalone_clipboard target action
-                ~read:Lui_shell.clipboard_read ~write:Lui_shell.clipboard_write
-          | _ -> None
-        in
-        (match standalone, clipboard_action with
-         | Some patches, _ -> apply_patches patches
-         | None, Some `Copy ->
-             (* Ctrl+Insert at a collapsed caret must not copy a block reference. *)
-             if not windows_clipboard_insert ||
-                Option.exists (fun editing -> Edit_model.has_selection editing.Editor_state.model)
-                  (Editor_state.editing ())
-             then emit_dom "copy" target []
-         | None, Some `Cut -> emit_dom "cut" target []
-         | None, Some `Paste ->
-             let text =
-               Option.value (Lui_shell.clipboard_read ()) ~default:""
-             in
-             let items = ["text/plain", text] in
-             let items = match Lui_shell.clipboard_read_format "text/html" with
-               | Some html -> items @ ["text/html", html]
-               | None -> items in
-             let items = match Lui_shell.clipboard_read_format "application/logseq" with
-               | Some logseq -> items @ ["application/logseq", logseq]
-               | None -> items in
-             if Host_platform.platform_code = 4 && block_editor
-             then
-               (match Host_requests.linux_clipboard_paths () with
-                | [] ->
-                    let files = Option.to_list (Host_requests.clipboard_image ()) in
-                    emit_clipboard_paste target (Ui_dom_native.mime_clipboard_data ~files items)
-                | paths ->
-                    Host.enqueue (fun () ->
-                      if Option.is_some (Editor_state.editing ()) then
-                        Option.iter (fun upload ->
-                          Asset_dom.confirm_clipboard_paths ~upload
-                            ~prepare:Host_requests.prepare_confirmed_clipboard_file paths)
-                          (Editor_actions.capture_asset_upload ())))
-             else if Sys.win32 && block_editor then
-               (match Host_requests.windows_clipboard_paths () with
-                | [] ->
-                    let files = Option.to_list (Host_requests.clipboard_image ()) in
-                    emit_clipboard_paste target (Ui_dom_native.mime_clipboard_data ~files items)
-                | paths ->
-                    Host.enqueue (fun () ->
-                      if Option.is_some (Editor_state.editing ()) then
-                        Option.iter (fun upload ->
-                          Asset_dom.confirm_clipboard_paths ~upload
-                            ~prepare:Host_requests.prepare_confirmed_clipboard_file paths)
-                          (Editor_actions.capture_asset_upload ())))
-             else
-               let files =
-                 if Host_platform.is_macos && Option.is_some (Editor_state.editing ())
-                 then clipboard_files () else []
-               in
-               emit_clipboard_paste target (Ui_dom_native.mime_clipboard_data ~files items)
-         | None, None -> ())
+        clipboard_default ~block_editor ~target ~windows_clipboard_insert clipboard_action
     end
     )
   in
@@ -5528,6 +6181,15 @@ let () =
   (* Keep disclosures immediate on hosts without a motion preference. *)
   if Host_platform.is_macos || Sys.win32 then
     Platform_native.reduced_motion := Native_window.reduced_motion;
+    if not (Settings_window.is_child || capture_window) then
+      Pane_driver_host.install
+        { store = store_of; scene = (fun () -> Lui_host.scene (Option.get !host_cell));
+          rect_of = shifted_layout_rect; scale = (fun () -> !scale_cell);
+          color = (fun _ -> Option.value ~default:(Lui_scene.color 255 255 255 255)
+            (Theme_vars.color_of "var(--ls-primary-background-color, background)"));
+          request_frame = (fun () -> host_req_repaint := true); now = perf_s;
+          snap_layout = (fun () ->
+            Option.iter (fun host -> Lui_host.set_reduced_motion host true) !host_cell) };
   Platform_native.document_restart := Some restart_renderer;
 
   let new_window () = Native_embed.platform_event "menu-new-window\n{}" in
@@ -5564,15 +6226,14 @@ let () =
       always_on_top := not !always_on_top;
       always_on_top_dirty := true
     | 21 -> Native_embed.platform_event "menu-open-settings\n{}"
-    | 22 -> Native_embed.platform_event "menu-toggle-right-sidebar\n{}"
-    | 23 -> Native_embed.platform_event "menu-toggle-wide-mode\n{}"
-    | 24 ->
+    | 22 -> Native_embed.platform_event "menu-toggle-wide-mode\n{}"
+    | 23 ->
       Native_embed.platform_event "menu-open-settings\n{\"tab\":\"keymap\"}"
-    | 25 -> apply_content_zoom `In
-    | 26 -> apply_content_zoom `Out
-    | 27 -> apply_content_zoom `Reset
-    | 28 -> Native_embed.platform_event "menu-close-tab\n{}"
-    | 29 -> native_app_op 6 (* Close Window *)
+    | 24 -> apply_content_zoom `In
+    | 25 -> apply_content_zoom `Out
+    | 26 -> apply_content_zoom `Reset
+    | 27 -> Native_embed.platform_event "menu-close-tab\n{}"
+    | 28 -> native_app_op 6 (* Close Window *)
     | _ -> ()
   in
   Callback.register "ocaml_host_menu_command" menu_command;
@@ -5793,7 +6454,9 @@ let () =
     if viewport.Lui_scene.h > 0. then begin
       let origin = ((engine_rect list).Lui_scene.y -. viewport.y) /. !scale_cell in
       let height = viewport.h /. !scale_cell in
-      let geometry = list, origin, height in
+      (* A remounted list keeps its host node but starts without a viewport.
+         Its mount-time alias tells it apart from the previous list. *)
+      let geometry = list, !Platform.dom_handler_aliases list, origin, height in
       if offset <> None || !window_geometry <> Some geometry then begin
         window_geometry := Some geometry;
         let fields =
@@ -5840,9 +6503,9 @@ let () =
         set_window_thumb scroll (if thumb then Some (list, scroll, offset) else None);
         true in
       let on_scroll x y =
+        let px = x *. !scale_cell and py = y *. !scale_cell in
         let path =
-          hit_path ~spatial:(spatial_index ()) store rects
-            ~x:(x *. !scale_cell) ~y:(y *. !scale_cell)
+          hit_path ~spatial:(spatial_index_at ~x:px ~y:py) store rects ~x:px ~y:py
         in
         let rec overlay_before_scroll = function
           | [] -> false
@@ -5900,7 +6563,7 @@ let () =
               focused = 0 || ((focused = scroll || Lui_query.is_desc store focused scroll)
                                && not (text_entry (Lui_store.kind store focused)))
               || focus_on_pages_link in
-            focus_on_table &&
+            focus_on_table && Host_interaction.in_active_pane store scroll &&
             request (Host_interaction.navigation_offset step ~offset:target ~cap
               ~height:(engine_rect scroll).Lui_scene.h ~scale:!scale_cell))
             (Host_interaction.navigation_step key mods)
@@ -5924,7 +6587,7 @@ let () =
           | Some scroll, Some image ->
               (* Use the new scroll limits before converting the image
                  point into a device-pixel scroll adjustment. *)
-              Hashtbl.remove content_bounds scroll;
+              Text_engine.Int_tbl.remove content_bounds scroll;
               update_scroll_caps scroll;
               (match shifted_layout_rect image with
                | Some after when not (Lui_scene.rect_empty after) ->
@@ -5937,7 +6600,16 @@ let () =
   in
   let vertical_wheel = ref false in
   let fast_journals = ref false in
+  let swallow_option_text = ref false in
   let handle_input ?key_name input =
+    (match input with
+     | Input.Key_down (key, mods, _) ->
+         swallow_option_text :=
+           Host_platform.is_macos
+           && Host_interaction.code_block_leave_chord key mods
+           && Logseq_codemirror.navigates (Ui.focused ui)
+           && (current_ime ()).Lui_ime.marked_text = ""
+     | _ -> ());
     (if Sys.win32 then match input with
      | Input.Move _ when !scrollbar_drag <> None || !window_drag <> None -> ()
      | Input.Move (x, y) | Input.Button_down (x, y, Input.Left, _, _)
@@ -5964,6 +6636,10 @@ let () =
          if dismissed then invalidate_component_paint ()
      | _ -> ());
     match input with
+    | Input.Text_input _ when !swallow_option_text ->
+        swallow_option_text := false;
+        on_component_input ();
+        []
     | Input.Key_down (Input.Escape, mods, false)
       when (capture_window || Settings_window.is_child) && mods = Input.mods_none
            && Ui.overlay_top ui = 0 && Ui.open_menu ui = 0
@@ -6041,7 +6717,8 @@ let () =
           let key_name = dom_key sc in
           if down then begin
             Renderer_metrics.note_key metrics key_name;
-            note_input input
+            note_input input;
+            cancel_selection_menu ()
           end;
           if down then Host_requests.drain_dom_focus ();
           if down && not (Keyboard_capture.active ())
@@ -6063,6 +6740,7 @@ let () =
           let input = Input.Text_input s in
           Renderer_metrics.note_text metrics s;
           note_input input;
+          cancel_selection_menu ();
           Host_requests.drain_dom_focus ();
           if not (Keyboard_capture.active ())
              && not (block_context_menu_key_target ())
@@ -6079,6 +6757,7 @@ let () =
                  (Native_embed.extension_event tgt "logseq-editor" "insert"
                     (Printf.sprintf {|{"text":%s}|} (jstr s))))
       | `move (window_x, window_y) ->
+          note_window_motion window_x window_y;
           let x = window_to_layout window_x and y = window_to_layout window_y in
           apply_actions (handle_input (Input.Move (x, y)));
           on_dom_motion ~x ~y ~rx:0.
@@ -6086,7 +6765,9 @@ let () =
       | `bdown (window_x, window_y, b, clicks) ->
           let x = window_to_layout window_x and y = window_to_layout window_y in
           let input = Input.Button_down (x, y, b, clicks, nomods) in
+          note_input_button_state input;
           note_input input;
+          cancel_selection_menu ();
           if b = Input.Left then Native_window.hold_pointer text_input true;
           if not (consume_backdrop_input input) then begin
             apply_actions (handle_input input);
@@ -6096,6 +6777,7 @@ let () =
       | `bup (window_x, window_y, b) ->
           let x = window_to_layout window_x and y = window_to_layout window_y in
           let input = Input.Button_up (x, y, b, nomods) in
+          note_input_button_state input;
           note_input input;
           if b = Input.Left then Native_window.hold_pointer text_input false;
           if not (consume_backdrop_input input) then begin
@@ -6241,11 +6923,11 @@ let () =
       let shortcut = Atomic.exchange capture_shortcut_requested false in
       (* Carbon consumes the chord before SDL. The foreground panel owns
          it even when blocks are selected and no editor has focus. *)
-      if shortcut && !capture_visible && !window_has_focus && opened && not !quit_preparing
+      if shortcut && !capture_visible && !window_has_focus && opened && not !close_preparing
          && Ui.open_menu ui = 0 && (current_ime ()).Lui_ime.marked_text = ""
          && Dialogs_state.is_top "quick-add"
       then Native_embed.with_entry_lock Editor_actions.quick_add_blocks_to_today
-      else if shortcut && !capture_visible && not !quit_preparing && opened then
+      else if shortcut && !capture_visible && not !close_preparing && opened then
         show_capture ()
     end
   in
@@ -6299,6 +6981,9 @@ let () =
     end
   in
   let dropped_files = ref [] in
+  (* A key that moved focus belongs to the host through its release, even
+     when its keydown has already handed the keyboard to a webview. *)
+  let browser_keys = Hashtbl.create 4 in
   let drain_events ~open_link_block_menu () =
     let handle_event ~injected e =
         component_input := false;
@@ -6310,11 +6995,17 @@ let () =
            | Sdl.Event.Drop_complete ->
                let paths = List.rev !dropped_files in
                dropped_files := [];
+               let x, y = Ui.pointer ui in
+               let path = hit_path ~spatial:(spatial_index ()) store rects
+                 ~x:(x *. !scale_cell) ~y:(y *. !scale_cell) in
                if paths <> [] then
-                 Native_embed.enqueue_platform_event "file-drop"
+                 (match List.find_map (fun node -> Option.bind
+                    (Lui_query.data_attr store node "data-chat-pane") int_of_string_opt) path with
+                 | Some id -> Host.enqueue (fun () -> Chats_host.deliver id (chat_paths paths))
+                 | None -> Native_embed.enqueue_platform_event "file-drop"
                    (Js.Json.JObject
                      [ "paths", Js.Json.JArray
-                         (Array.of_list (List.map (fun path -> Js.Json.JString path) paths)) ])
+                         (Array.of_list (List.map (fun path -> Js.Json.JString path) paths)) ]))
            | _ -> ());
         (match event.kind with
          | Sdl.Event.User code when code = Bridge.wakeup_event_code ->
@@ -6323,6 +7014,9 @@ let () =
         (match event.kind with
          | Sdl.Event.Other kind when linux && kind = Sdl3.Sdl.event_system_theme_changed ->
            Native_embed.enqueue_system_appearance (sdl_prefers_dark ())
+         | Sdl.Event.Window ((Restored | Shown), _, _)
+           when windows_caption && event.window_id = Sdl.get_window_id !win ->
+           last_caption := None
          | Sdl.Event.Window ((Focus_lost | Hidden | Minimized), _, _)
            when event.window_id = Sdl.get_window_id !win ->
            scrollbar_drag := None;
@@ -6413,7 +7107,12 @@ let () =
             let converted = Native_window.input_of_event input_state e in
             if was_shift <> cursor_shift () then refresh_cursor ();
             match converted, event.kind with
+            | _, Sdl.Event.Window (Close_requested, _, _) ->
+                request_close ();
+                None
             | Some (Input.Move (x, y)), _ ->
+                if event.window_id = Sdl.get_window_id !win then
+                  note_window_motion x y;
                 Some (Input.Move (window_to_layout x, window_to_layout y))
             | Some (Input.Button_down (x, y, button, clicks, mods)), _ ->
                 Some (Input.Button_down
@@ -6430,8 +7129,14 @@ let () =
               Some (Input.Text_input "")
             | converted, _ -> converted
         in
+        if event.window_id = Sdl.get_window_id !win then
+          (match input with
+           | Some (Input.Button_down _ as button_input)
+           | Some (Input.Button_up _ as button_input) ->
+               note_input_button_state button_input
+           | _ -> ());
         let input =
-          if Atomic.get renderer_reload_pending || !quit_preparing then
+          if Atomic.get renderer_reload_pending || !close_preparing then
             match input with
             | Some (Input.Move _ | Input.Button_down _ | Input.Button_up _
                    | Input.Wheel _ | Input.Wheel_mods _ | Input.Key_down _
@@ -6452,13 +7157,58 @@ let () =
           | _ -> false
         in
         let input = if stale_repeat then None else input in
+        (* Menu commands and physical shortcuts share this key path. *)
+        let browser_handled = match event.kind with
+          | Sdl.Event.Key_down key when key.repeat && Hashtbl.mem browser_keys key.scancode -> true
+          | Sdl.Event.Key_down key ->
+            let handled = browser_key ~injected input in
+            if handled then Hashtbl.replace browser_keys key.scancode ()
+            else Hashtbl.remove browser_keys key.scancode;
+            handled
+          | Sdl.Event.Key_up key when Hashtbl.mem browser_keys key.scancode ->
+            Hashtbl.remove browser_keys key.scancode;
+            true
+          | Sdl.Event.Window (Focus_lost, _, _) -> Hashtbl.clear browser_keys; false
+          | _ -> false in
+        let webview_editing = browser_handled || match input, event.kind with
+          | Some (Input.Key_down (_, mods, _)), Sdl.Event.Key_down key
+            when Host_platform.is_macos && mods.meta && not (mods.ctrl || mods.alt)
+              && Ui.focused ui = 0 && Ui.overlay_top ui = 0 && Ui.open_menu ui = 0
+              && not (Keyboard_capture.active ()) ->
+              let scancode = Native_window.shortcut_scancode ~mac:true ~scancode:key.scancode
+                ~keycode:key.keycode ~modified_keycode:key.modified_keycode ~keymod:key.keymod in
+              let command = match dom_key scancode, mods.shift with
+                | "c", false -> Some "copy:" | "x", false -> Some "cut:"
+                | "v", false -> Some "paste:" | "a", false -> Some "selectAll:"
+                | "z", false -> Some "undo:" | "z", true -> Some "redo:"
+                | _ -> None in
+              Option.exists (webview_edit event.window_id) command
+          | _ -> false in
         (* Injected snapshots have no raw SDL payload for embedded WebKit. *)
-        let webview_handled = not injected && event.window_id = Sdl.get_window_id !win
+        let webview_handled = not webview_editing &&
+          match input with
+          | Some (Input.Key_down (_, mods, _)) when Host_platform.is_macos &&
+              Host_webviews.has_keyboard_focus webviews ->
+              (* WebKit already received ordinary keys. Command equivalents
+                 still reach the application menu and pane shortcuts. *)
+              not mods.meta && Ui.overlay_top ui = 0 && Ui.open_menu ui = 0
+          | _ -> not injected && event.window_id = Sdl.get_window_id !win
           && Host_webviews.forward_sdl_event webviews
                ~hit_path:(fun ~x ~y -> dom_hit_path ~x:(window_to_layout x) ~y:(window_to_layout y) ())
                e event in
-        if event.window_id = Sdl.get_window_id !win && event.kind = Sdl.Event.User 0x4c535750 then
+        if event.window_id = Sdl.get_window_id !win && event.kind = Sdl.Event.User 0x4c535750 then begin
+          (* AppKit delivers this click directly to WebKit. Release the host
+             text input so SDL cannot also interpret the page's keystrokes. *)
+          Ui.set_focused ui store 0;
+          apply_action (Focus_changed 0);
+          let x, y = webview_press_point event.window_id in
+          let path = dom_hit_path ~x:(window_to_layout x) ~y:(window_to_layout y) () in
+          Option.iter (fun id ->
+            Host_webviews.focus_browser webviews id;
+            focus_tool id) (List.find_opt (fun id ->
+            Lui_store.kind store id = "extension:" ^ Browser_pane.identifier) path);
           emit_dom "ls:webview-press" 0 []
+        end else if webview_editing then ()
         else if webview_handled then begin
           match input with
           | Some (Input.Button_down (x, y, button, clicks, mods)) ->
@@ -6479,7 +7229,9 @@ let () =
          | _ -> ());
         (if match event.kind with Sdl.Event.Window (Focus_lost, _, _) -> true | _ -> false
          then begin
+           Host_terminal.cancel_drag ();
            dom_buttons := 0;
+           input_buttons := 0;
            dom_down := None;
            window_drag := None;
            Option.iter (fun (_, scroll, _) -> set_window_thumb scroll None) !window_thumb;
@@ -6556,6 +7308,15 @@ let () =
         (match input with
          | Some input ->
            note_input ~timestamp_ns:event.timestamp_ns input;
+           (* Native selection menus are modeless in the host loop. Input
+              delivered to the SDL scene is outside the GTK menu by
+              definition, especially control-injected input that GTK can
+              never observe; close the menu before that input mutates the
+              selection or editor underneath it. *)
+           (match input with
+            | Input.Button_down _ | Input.Key_down _ | Input.Text_input _ ->
+                cancel_selection_menu ()
+            | _ -> ());
            (* Pan observing must precede the consume/component gates: a
               lightbox press is legitimately consumed by overlay or
               component input handling, but the gesture still needs the
@@ -6590,7 +7351,16 @@ let () =
            let marked_before = ime_before.Lui_ime.marked_text in
            let composing_before = marked_before <> "" in
            let target_before = editor_target () in
+           let terminal = Ui.focused ui in
            (match target_before, input with
+            | None, Input.Text_editing (text, cursor, len) when Host_terminal.is_terminal store terminal ->
+                Host_interaction.Editor_ime.feed editor_ime ~sink:terminal (`Editing (text, cursor, len));
+                repaint_node terminal
+            | None, Input.Key_down _ when composing_before && Host_terminal.is_terminal store terminal -> ()
+            | None, Input.Text_input text when composing_before && Host_terminal.is_terminal store terminal ->
+                Host_interaction.Editor_ime.feed editor_ime ~sink:terminal (`Commit text);
+                repaint_node terminal;
+                dispatch_input ?key_name input
             | Some sink, Input.Text_editing (text, cursor, len) ->
                 Host_interaction.Editor_ime.feed editor_ime ~sink (`Editing (text, cursor, len))
             | Some sink, Input.Text_input text when composing_before ->
@@ -6769,8 +7539,8 @@ let () =
   in
   let a11y =
     Lui_a11y.of_store store ~hidden:(fun id ->
-      fit_child_hidden id
-      || Ids.mem id !ax_modal_hidden
+      (not (Ids.is_empty !fitting_hidden) && Ids.mem id !fitting_hidden)
+      || (not (Ids.is_empty !ax_modal_hidden) && Ids.mem id !ax_modal_hidden)
       || (Host_platform.is_macos
           && Lui_overlay.menu_hidden store ~open_menu:(Ui.open_menu ui) id))
   in
@@ -6779,11 +7549,22 @@ let () =
       (Lui_store.string_prop store id "accessibility-identifier")
   in
   let ax_block_edit_data id =
-    Option.bind (Lui_store.string_prop store id "data-attrs") (fun raw ->
-      let attrs = Lui_protocol.data_attrs_decode raw in
-      match List.assoc_opt "data-edit-scope" attrs, List.assoc_opt "data-blockid" attrs with
-      | Some scope, Some uuid -> Some (scope, uuid)
-      | _ -> None)
+    match Lui_store.string_prop store id "data-attrs" with
+    | None ->
+      Text_engine.Int_tbl.remove ax_block_edit_cache id;
+      None
+    | Some raw ->
+      match Text_engine.Int_tbl.find_opt ax_block_edit_cache id with
+      | Some (previous, result) when previous == raw || previous = raw -> result
+      | _ ->
+        let attrs = Lui_protocol.data_attrs_decode raw in
+        let result =
+          match List.assoc_opt "data-edit-scope" attrs, List.assoc_opt "data-blockid" attrs with
+          | Some scope, Some uuid -> Some (scope, uuid)
+          | _ -> None
+        in
+        Text_engine.Int_tbl.replace ax_block_edit_cache id (raw, result);
+        result
   in
   let rec find_ax_block_content ?(through_focusable = false) id =
     match Lui_a11y.find a11y id with
@@ -6836,13 +7617,14 @@ let () =
       | Some block when sole_ax_link block = Some node.id -> ax_block_edit_data block.id
       | _ -> None
   in
-  let ax_pure_link_ids nodes =
-    nodes |> List.filter_map (fun (node : Lui_a11y.node_a11y) ->
-      if not node.state.focusable && is_ax_block_content node.id then
-        match sole_ax_link node with
-        | Some _ as link when Option.is_some (ax_block_edit_data node.id) -> link
-        | _ -> None
-      else None)
+  let ax_pure_link_ids () =
+    Text_engine.Int_tbl.fold (fun id () acc ->
+      match Lui_a11y.find a11y id with
+      | Some node when not node.state.focusable && is_ax_block_content id ->
+        (match sole_ax_link node with
+         | Some link when Option.is_some (ax_block_edit_data id) -> link :: acc
+         | _ -> acc)
+      | _ -> acc) ax_block_content_nodes []
   in
   let ax_pressable node = Option.is_some (ax_edit_target node) in
   let rec in_modal_subtree id =
@@ -6856,8 +7638,8 @@ let () =
     (* The block context menu is a global popup with no modal owner. *)
     && not (in_modal_subtree node.id)
   in
-  let ax_frames = Hashtbl.create 64 in
-  let ax_frame id = Option.value (Hashtbl.find_opt ax_frames id) ~default:Rects.zero in
+  let ax_frames = Text_engine.Int_tbl.create 64 in
+  let ax_frame id = Option.value (Text_engine.Int_tbl.find_opt ax_frames id) ~default:Rects.zero in
   let editor_block id =
     if id <> 0 && Lui_store.mem store id
        && Lui_store.kind store id = "extension:logseq-editor"
@@ -7021,19 +7803,19 @@ let () =
     Ui.open_menu ui, !win_w, !win_h, !scale_cell
   in
   let collect_visible_ax_frames ?(on_frame = fun _ -> ()) ?after frames =
-    Hashtbl.clear frames;
+    Text_engine.Int_tbl.clear frames;
     walk_visible_frames ?after (fun id clipped ->
-      Hashtbl.replace frames id clipped;
+      Text_engine.Int_tbl.replace frames id clipped;
       on_frame id)
   in
-  let linux_ax_frames = Hashtbl.create 64 and linux_ax_epoch = ref None in
+  let linux_ax_frames = Text_engine.Int_tbl.create 64 and linux_ax_epoch = ref None in
   let linux_ax_rect id =
     let epoch = ax_geometry_epoch (), Lui_store.revision store in
     if !linux_ax_epoch <> Some epoch then begin
       collect_visible_ax_frames linux_ax_frames;
       linux_ax_epoch := Some epoch
     end;
-    Hashtbl.find_opt linux_ax_frames id
+    Text_engine.Int_tbl.find_opt linux_ax_frames id
   in
   let visible_press_rect id =
     Option.value (linux_ax_rect id) ~default:Rects.zero
@@ -7180,7 +7962,7 @@ let () =
       let unfold = custom unfold_code_action unfold_label in
       let nodes = Lui_a11y.flatten a11y in
       let editable_links =
-        ax_pure_link_ids nodes |> List.filter ax_link_is_editable |> Ids.of_list
+        ax_pure_link_ids () |> List.filter ax_link_is_editable |> Ids.of_list
       in
       Some (List.filter_map (fun (node : Lui_a11y.node_a11y) ->
         let formula = linux_formula_target node in
@@ -7235,7 +8017,7 @@ let () =
     Native_window.accessibility_publishing true;
     Fun.protect f ~finally:(fun () -> Native_window.accessibility_publishing false)
   in
-  let published_ax_frames = Hashtbl.create 64 in
+  let published_ax_frames = Text_engine.Int_tbl.create 64 in
   let ax_view_geometry = ref None in
   let ax_bridge =
     if Host_platform.is_macos then begin
@@ -7252,10 +8034,10 @@ let () =
       let frame_of id =
         let frame = view_rect (ax_frame (ax_rect_node id)) in
         (* Returning None leaves the bridge's existing frame untouched. *)
-        match Hashtbl.find_opt published_ax_frames id with
+        match Text_engine.Int_tbl.find_opt published_ax_frames id with
         | Some previous when previous = frame -> None
         | _ ->
-          Hashtbl.replace published_ax_frames id frame;
+          Text_engine.Int_tbl.replace published_ax_frames id frame;
           Some frame
       in
       let bridge = publish_accessibility (fun () ->
@@ -7291,7 +8073,7 @@ let () =
           let geometry = !window_screen_epoch, !win_w, !win_h, !scale_cell in
           if !ax_view_geometry <> Some geometry then begin
             ax_view_geometry := Some geometry;
-            Hashtbl.clear published_ax_frames
+            Text_engine.Int_tbl.clear published_ax_frames
           end;
           let menu = Ui.open_menu ui in
           let previous_menu, previous_panels = !ax_open_menu in
@@ -7307,7 +8089,7 @@ let () =
               visibility_changed) bridge) in
           List.iter (fun id ->
             if Option.is_none (Lui_a11y.find a11y id) then
-              Hashtbl.remove published_ax_frames id) changed;
+              Text_engine.Int_tbl.remove published_ax_frames id) changed;
           changed
         | None, Some bridge -> Lui_ax_windows.sync ~visibility_changed bridge
         | None, None -> [] in
@@ -7368,7 +8150,7 @@ let () =
             if node.role = Group && node.name = None
                && node.description = None && not node.state.focusable
             then None
-            else Hashtbl.find_opt ax_frames node.id in
+            else Text_engine.Int_tbl.find_opt ax_frames node.id in
           let bounds = List.fold_left (fun bounds id ->
             match Option.bind (Lui_a11y.find a11y id) set_bounds, bounds with
             | None, _ -> bounds
@@ -7376,8 +8158,8 @@ let () =
             | Some child, Some own -> Some (merge_bounds own child))
             own node.children in
           (match bounds with
-           | Some r -> Hashtbl.replace ax_frames node.id r
-           | None -> Hashtbl.remove ax_frames node.id);
+           | Some r -> Text_engine.Int_tbl.replace ax_frames node.id r
+           | None -> Text_engine.Int_tbl.remove ax_frames node.id);
           (* Keep the AppKit menu's frame and semantic parent, but don't
              enlarge the trigger or its row to include the popup. *)
           if Host_platform.is_macos && Lui_overlay.trigger_owned store node.id
@@ -7393,7 +8175,7 @@ let () =
          retained AX records. Refresh on store updates as well. *)
       if changed <> [] || !ax_edit_action_key <> Some edit_action_key then begin
         ax_edit_action_key := Some edit_action_key;
-        let ids = ax_pure_link_ids (Lui_a11y.flatten a11y) in
+        let ids = ax_pure_link_ids () in
         let actions = List.map (fun id -> id, edit_label) in
         Option.iter (fun (bridge, _) ->
           publish_accessibility (fun () -> Lui_ax.set_custom_actions bridge (actions ids))) ax_bridge;
@@ -7407,7 +8189,7 @@ let () =
           (match Host_requests.accessibility_editor ~sink ~block_id ~source:model.source with
            | Some (e, ctx) ->
              let bounds =
-               match Hashtbl.find_opt ax_frames (ax_rect_node sink) with
+               match Text_engine.Int_tbl.find_opt ax_frames (ax_rect_node sink) with
                | None -> []
                | Some clip ->
                  Host_requests.accessibility_bounds ~visual_order:Sys.win32 e ctx
@@ -7653,7 +8435,7 @@ let () =
   (* app-icons is queued during init, before this thread drains the
      mailbox. Without a drain the startup line always reports icons=0
      and the first frame paints with an empty registry. *)
-  Host_requests.drain ();
+  Host_requests.drain !win;
   Daemon_client.boot_mark "icons drained";
   log "logseq_native: %dx%d drawable (scale %.2f), renderer=%s, icons=%d"
     dw dh scale (!renderer_cell).Lui_host.name (Host_icons.count ());
@@ -7664,6 +8446,7 @@ let () =
      as hardware input. Wall-clock only paces the injection itself. *)
   let test_drag = ref None in
   let test_invoke : Wire.t Js.Promise.t option ref = ref None in
+  let test_rtc : (bool * Wire.t Js.Promise.t) option ref = ref None in
   let run_test_command ~idle =
     let open Host_test_control in
     let enqueue kind =
@@ -7684,14 +8467,22 @@ let () =
         modified_keycode = Scancode.get_key_from scancode keymod false } in
     let input_reply = `Assoc ["frame", `Int !frame] in
     function
-    | Tree (target, visible) ->
-        Some (tree store ~visible_rect:visible_rect_in_viewport
-          ~focused:(Ui.focused ui) ~frame:!frame target visible)
-    | State ->
+    | Tree (target, visible, max_string_bytes, include_data_attrs) ->
+        Some (tree store ~scale:!scale_cell ~backing_scale:!backing_scale
+          ~visible_rect:visible_rect_in_viewport
+          ~focused:(Ui.focused ui) ~frame:!frame target visible max_string_bytes include_data_attrs)
+    | State (include_blocks, max_string_bytes) ->
         Native_embed.with_entry_lock (fun () ->
           let app = Option.get !Native_embed.current_app in
-          Some (state (Lui_app.model app) ~route:(Router.route_path ()) ~frame:!frame
-                  ~selected_text:(selected_text ())))
+          let settings_window = match Settings_window.status () with
+            | Settings_window.Open { pid; repo; presented } ->
+                `Assoc [ "open", `Bool true; "pid", `Int pid; "repo", `String repo;
+                        "presented", `Bool presented ]
+            | Settings_window.Closed -> `Assoc [ "open", `Bool false ]
+          in
+          Some (state (Lui_app.model app) ~include_blocks ~max_string_bytes
+                  ~route:(Router.route_path ()) ~frame:!frame
+                  ~selected_text:(selected_text ()) ~settings_window))
     | Click (target, mouse_button, modifiers) ->
         let matching = Lui_store.preorder store |> List.filter_map (fun id ->
           if matches store target id then
@@ -7710,20 +8501,42 @@ let () =
         let modifier = match modifiers with
           | [] -> None
           | first :: _ -> Some (test_key (fst (modifier_key first)) modifiers) in
-        Option.iter (fun key -> enqueue (Key_down key)) modifier;
-        enqueue (Mouse_motion { x; y; xrel = 0.; yrel = 0. });
-        enqueue (Mouse_button_down button);
-        enqueue (Mouse_button_up button);
-        Option.iter (fun (key : Sdl.Event.key) ->
-          enqueue (Key_up { key with keymod = Sdl.get_mod_state () })) modifier;
+        if Host_platform.is_macos && mouse_button = 1 && modifiers = []
+           && Lui_store.kind store id = "extension:" ^ Browser_pane.identifier then
+          (* A WKWebView receives AppKit clicks outside the SDL hit path. *)
+          ignore (control_gesture (Sdl.get_window_id !win) x y)
+        else begin
+          Option.iter (fun key -> enqueue (Key_down key)) modifier;
+          enqueue (Mouse_motion { x; y; xrel = 0.; yrel = 0. });
+          enqueue (Mouse_button_down button);
+          enqueue (Mouse_button_up button);
+          Option.iter (fun (key : Sdl.Event.key) ->
+            enqueue (Key_up { key with keymod = Sdl.get_mod_state () })) modifier
+        end;
+        host_req_repaint := true;
+        Some input_reply
+    | Webview_drop (x, y, content) ->
+        let point n = float_of_int n /. !backing_scale in
+        let accepted = webview_drop (Sdl.get_window_id !win) (point x) (point y) content in
+        Some (`Assoc ["accepted", `Bool accepted])
+    | Input_area ->
+        let module R = Sdl3.T.Rect in
+        let area = R.create () in
+        ignore (sdl_ok (Sdl3.Sdl.get_text_input_area !win (Some area)));
+        Some (`Assoc ["x", `Int (R.get area R.x); "y", `Int (R.get area R.y);
+                      "width", `Int (R.get area R.w); "height", `Int (R.get area R.h)])
+    | Preedit (text, cursor) ->
+        enqueue (Text_editing (text, cursor, 0));
         Some input_reply
     | Type text ->
         enqueue (Text_input text);
+        host_req_repaint := true;
         Some input_reply
     | Drop_files paths ->
         enqueue Drop_begin;
         List.iter (fun path -> enqueue (Drop_file path)) paths;
         enqueue Drop_complete;
+        host_req_repaint := true;
         Some input_reply
     | Keypress (name, modifiers) ->
         let scancode = Sdl3.Categories.Keyboard.Scancode.get_from_name name in
@@ -7731,12 +8544,14 @@ let () =
         let key = test_key scancode modifiers in
         enqueue (Key_down key);
         enqueue (Key_up { key with keymod = Sdl.get_mod_state () });
+        host_req_repaint := true;
         Some input_reply
     | Scroll (x, y, dx, dy, count) ->
         enqueue (Mouse_motion { x; y; xrel = 0.; yrel = 0. });
         for _ = 1 to count do enqueue (Mouse_wheel (dx, dy)) done;
+        host_req_repaint := true;
         Some input_reply
-    | Drag (x1, y1, x2, y2, steps, hold_ms) ->
+    | Drag { x1; y1; x2; y2; steps; hold_ms; escape } ->
         let backing = !backing_scale in
         let sx x = x /. backing and sy y = y /. backing in
         (match !test_drag with
@@ -7760,6 +8575,11 @@ let () =
              else begin
                let x = sx x2 and y = sy y2 in
                enqueue (Mouse_motion { x; y; xrel = 0.; yrel = 0. });
+               if escape then begin
+                 let key = test_key (Sdl3.Categories.Keyboard.Scancode.get_from_name "Escape") [] in
+                 enqueue (Key_down key);
+                 enqueue (Key_up key)
+               end;
                enqueue (Mouse_button_up { x; y; button = 1; clicks = 1 });
                test_drag := None;
                Some input_reply
@@ -7769,9 +8589,30 @@ let () =
           Ui_services.nav_set_hash (Runtime.nav_hash path));
         Some input_reply
     | Rtc running ->
-        Native_embed.with_entry_lock (fun () ->
-          if running then Rtc_ops.start (Runtime.repo ()) else Rtc_ops.stop ());
-        Some input_reply
+        (match !test_rtc with
+         | None ->
+             let repo = Native_embed.with_entry_lock (fun () -> (Runtime.model ()).Model.repo) in
+             let promise =
+               match running, repo with
+               | true, None -> fail "rtc_unavailable" "RTC start requires an open graph"
+               | true, Some repo ->
+                   Native_embed.with_entry_lock (fun () -> Rtc_ops.start_observed repo)
+               | false, _ ->
+                   Native_embed.with_entry_lock (fun () -> Rtc_ops.stop_observed ())
+             in
+             test_rtc := Some (running, promise);
+             None
+         | Some (_, promise) ->
+             (match promise.Js.Promise.state with
+              | Js.Promise.Pending -> None
+              | Js.Promise.Resolved wire ->
+                  test_rtc := None;
+                  if Rtc_error.is_error wire then
+                    fail "rtc_failed" (Transit.to_string wire)
+                  else Some input_reply
+              | Js.Promise.Rejected error ->
+                  test_rtc := None;
+                  fail "rtc_failed" (Printexc.to_string error)))
     | Export_pdf (block_uuids, page_uuid) ->
         let target : Dom_ext.export_target =
           match block_uuids, page_uuid with
@@ -7786,7 +8627,7 @@ let () =
                "bytes", `Int (String.length bytes);
                "data-b64", `String (Platform_native.base64_encode bytes) ])
          | None -> fail "export_failed" "PDF export produced no document")
-    | Invoke (name, args) ->
+    | Invoke (name, args, _, include_wire, include_transit) ->
         (match !test_invoke with
          | None ->
              let promise =
@@ -7799,9 +8640,15 @@ let () =
               | Js.Promise.Pending -> None
               | Js.Promise.Resolved wire ->
                   test_invoke := None;
-                  Some (`Assoc [
-                    "wire", json_of_wire wire;
-                    "transit", `String (Transit.to_string wire) ])
+                  let fields =
+                    if include_transit then
+                      [ "transit", `String (Transit.to_string wire) ]
+                    else []
+                  in
+                  let fields =
+                    if include_wire then ("wire", json_of_wire wire) :: fields else fields
+                  in
+                  Some (`Assoc fields)
               | Js.Promise.Rejected error ->
                   test_invoke := None;
                   fail "invoke_failed" (Printexc.to_string error)))
@@ -7831,6 +8678,7 @@ let () =
      Unchanged frames skip Input.Caret so a focused field does not
      dirty the painter every tick. *)
   let caret_key = ref None in
+  let terminal_anchor = ref None in
   (* [last_busy] gates the idle sleep: any activity below refreshes
      it, so the 1ms fast poll persists through bursts (boot, typing)
      and the blocking wait only kicks in after sustained quiet. *)
@@ -7838,6 +8686,7 @@ let () =
   let last_compacted_heap_words = ref 0 in
   let idle_paint_trimmed = ref false in
   let last_idle_heap_check = ref (Float.neg_infinity, false) in
+  let code_editor_warmed = ref false in
   let heap_growth_limit = 8 * 1024 * 1024 / (Sys.word_size / 8) in
   let idle_heap_pressure = 48 * 1024 * 1024 / (Sys.word_size / 8) in
   let metrics_log = Option.map open_out (Sys.getenv_opt "LOGSEQ_NATIVE_METRICS") in
@@ -7856,21 +8705,25 @@ let () =
      fast path. *)
   let note_scroll_geometry_moves () =
     let reached_end = ref false in
+    let deltas = ref [] in
     Host_interaction.Node_ids.iter
       (fun id ->
         if Lui_store.mem store id && Ui.scrollable store id then begin
           let current = (Ui.scroll_offset_x ui id, Ui.scroll_offset ui id) in
           let previous =
             Option.value ~default:(0., 0.)
-              (Hashtbl.find_opt painted_scroll_offsets id)
+              (Text_engine.Int_tbl.find_opt painted_scroll_offsets id)
           in
           if previous <> current then begin
+            let dx = fst current -. fst previous and dy = snd current -. snd previous in
+            deltas := (id, dx, dy) :: !deltas;
+            resume_a11y := Some (perf_s () +. 0.080);
             (* A large jump can cross an entire image between paints. Keep
                its measured slot, but only start new lazy loads once the
                viewport settles. Already decoded images remain visible. *)
-            if snd current <> snd previous then
+            if dy <> 0. then
               resume_embeds := Some (perf_s () +. 0.080);
-            let distance = abs_float (snd current -. snd previous) in
+            let distance = abs_float dy in
             let height = (engine_rect id).h in
             if distance > height *. 0.25 then resume_media := Some (perf_s () +. 0.080);
             if !vertical_wheel && id = main_scroller_id () then begin
@@ -7881,12 +8734,25 @@ let () =
               fast_journals := Outline_motion.fast_step ~distance ~height ~clipped ~previous:!fast_journals
             end;
             Lui_host.note_paint host id;
-            Lui_store.iter_preorder ~root:id store (fun child ->
-              if child <> id then Lui_host.note_moved host child)
+            if abs_float dx >= 1. || abs_float dy >= 1. then begin
+              let rec mark_direct_boxed parent =
+                List.iter (fun child ->
+                  Lui_host.note_moved host child;
+                  if Lui_paint.unboxed store child then mark_direct_boxed child)
+                  (Lui_store.child_ids store parent)
+              in
+              mark_direct_boxed id
+            end else
+              Lui_store.iter_preorder ~root:id store (fun child ->
+                if child <> id then Lui_host.note_moved host child)
           end;
-          Hashtbl.replace painted_scroll_offsets id current
+          Text_engine.Int_tbl.replace painted_scroll_offsets id current
         end)
       geometry_nodes.scrollables;
+    if !deltas <> [] then begin
+      scrolled_deltas := !deltas;
+      scrolled_epoch := Ui.scroll_epoch ui
+    end;
     !reached_end
   in
   let fit_capture () =
@@ -7959,16 +8825,22 @@ let () =
     Host_webviews.begin_frame webviews;
     (* Foreground inheritance visits the same ancestors repeatedly. Focus,
        pointer and selection state stay fixed for this synchronous paint. *)
-    let paint () =
+    let paint ~abort_uncovered () =
       painting := true;
+      uncovered := false;
+      uncovered_abort := abort_uncovered;
+      prepare_paint_states store;
       Fun.protect ~finally:(fun () ->
         painting := false;
-        Hashtbl.clear paint_states)
-        (fun () -> ignore (Lui_host.repaint host)) in
-    paint ();
+        uncovered_abort := false;
+        Text_engine.Int_tbl.clear paint_states)
+        (fun () ->
+          try ignore (Lui_host.repaint host)
+          with View_rows_uncovered -> ()) in
+    paint ~abort_uncovered:true ();
     if !uncovered then begin
       sync_view_rows ();
-      paint ();
+      paint ~abort_uncovered:false ();
       if !uncovered then host_req_repaint := true
     end;
     (if Daemon_client.boot_trace && !painted_window <> windowed then begin
@@ -7979,6 +8851,15 @@ let () =
      end);
     let painted_layout = layout_key () in
     Host_webviews.end_frame webviews store;
+    (match !pending_page with
+     | None -> ()
+     | Some (leaf, owner) ->
+       pending_page := None;
+       (* A successful retry removes the button that owned focus. *)
+       let released = Ui.focused ui = 0 && not (Lui_store.mem store owner)
+         && not (Host_webviews.has_keyboard_focus webviews) in
+       if (owner = Ui.focused ui || released) && Ui.overlay_top ui = 0 && Ui.open_menu ui = 0 then
+         ignore (focus_page leaf));
     metrics.paint_ms <- (perf_s () -. paint_started) *. 1000.;
     let layout_ms = if metrics.layout_count > layout_before then metrics.layout_ms else 0. in
     Renderer_metrics.record_phase metrics Scene_build
@@ -7990,6 +8871,9 @@ let () =
     let populate_started = perf_s () in
     populate_rects ();
     (* Layout can produce visible-range events. Dispatch after publishing geometry. *)
+    let pin_actions = List.rev !end_pin_actions in
+    end_pin_actions := [];
+    apply_actions pin_actions;
     let dpi_actions = List.rev !dpi_scroll_actions in
     dpi_scroll_actions := [];
     apply_actions dpi_actions;
@@ -8019,12 +8903,15 @@ let () =
           let node, anchor = match target with
             | `Row row -> row, `Row (engine_rect row).Lui_scene.y
             | `End list -> list, `End (Ui.scroll_offset ui id) in
-          outline_scroll_anchor := Some (id, node, !scale_cell, anchor)) scroll)
+          (* A background pane also measures rows during this pass. *)
+          if vertical_scroll_ancestor node = id then
+            outline_scroll_anchor := Some (id, node, !scale_cell, anchor)) scroll)
         ~rect_of:(fun id -> Option.map (fun (r : Lui_scene.rect) ->
           r.y /. !scale_cell, r.w /. !scale_cell, r.h /. !scale_cell)
           (shifted_layout_rect id))
-        ~reveal:(fun id ->
-          reveal_actions := List.rev_append (Ui.scroll_show ui store id) !reveal_actions) ());
+        ~reveal:(fun target ->
+          let actions = Host_requests.scroll_into_view ~rect_of:shifted_rect ui store target in
+          reveal_actions := List.rev_append actions !reveal_actions) ());
     apply_actions (List.rev !reveal_actions);
     refresh_cursor ();
     metrics.populate_ms <- (perf_s () -. populate_started) *. 1000.;
@@ -8035,13 +8922,14 @@ let () =
     if Logseq_codemirror.layout ~rect_of:engine_rect ~scale:!scale_cell
          ~viewport_size:(content_width (), float !win_h) ~focused:(Ui.focused ui)
     then apply_actions (Ui.reveal_textarea_caret ui store);
-    Host_requests.flush_pending_focus ();
+    Host_requests.flush_pending_focus ~restore_editor:(not (Host_webviews.has_keyboard_focus webviews));
     let a11y_started = perf_s () in
     let layout_current = painted_layout = layout_key () in
+    Ui_dom_native.frame_painted ~layout_current;
     (* A restored draft can already fill the panel. Keep the initial
        frame hidden until its drawable matches the measured content. *)
     let first_capture = capture_window && not offscreen_test && not !capture_visible
-      && not !quit_preparing && (!capture_dialog_seen ||
+      && not !close_preparing && (!capture_dialog_seen ||
         match (Runtime.model ()).Model.phase with Model.Failed _ -> true | _ -> false) in
     if capture_window && (metrics.layout_count > layout_before || first_capture) then begin
       (* A compositor can enforce tiling or ignore position requests.
@@ -8085,7 +8973,22 @@ let () =
                    Host_requests.accessibility_line_starts e ctx model.source, bounds)
                    (Host_requests.accessibility_editor ~sink:id ~block_id ~source:model.source))))
     end;
-    sync_accessibility ~layout_current;
+    let focus_state = Ui.focused ui, Ui.open_menu ui, Ui.overlay_top ui in
+    let defer_focus =
+      focus_state = !a11y_last_focus_state
+      || (Ui.focused ui = 0 && Ui.open_menu ui = 0 && Ui.overlay_top ui = 0)
+    in
+    if defer_focus
+       && (!resume_a11y <> None
+           || (Option.is_some ax_bridge && !frame > 0 && layout_current)) then begin
+      a11y_last_focus_state := focus_state;
+      a11y_deferred := true;
+      if !resume_a11y = None then resume_a11y := Some (perf_s () +. 0.032)
+    end else begin
+      a11y_last_focus_state := focus_state;
+      a11y_deferred := false;
+      sync_accessibility ~layout_current
+    end;
     Renderer_metrics.record_phase metrics Accessibility ((perf_s () -. a11y_started) *. 1000.);
     incr frame;
     (* Let AppKit apply the restored windowed frame before entering fullscreen. *)
@@ -8109,7 +9012,7 @@ let () =
   let repaint_exposed () =
     let started = perf_s () in
     Host_interaction.advance_frame ui host ~now:started
-      ~reduced_motion:(Native_window.reduced_motion ());
+      ~reduced_motion:(Native_window.reduced_motion () || Pane_driver_host.changing_layout ());
     let w,h = Sdl.get_window_size !win in
     let resized = (w, h) <> !window_size || (use_cocoa && drawable () <> !window_pixels) in
     if resized then apply_actions (handle_input (Input.Resize (w, h)));
@@ -8165,10 +9068,9 @@ let () =
       ; "subtree_snapshots", Obj.repr Native_embed.subtree_cache
       ; "parsed_attributes", Obj.repr Native_embed.attrs_parse_cache
       ; "pending_batches", Obj.repr Native_embed.pending_batches
-      ; "caption_layouts", Obj.repr text_engine.Text_engine.layouts
       ; "editing_layouts", Obj.repr text_engine.editing_layouts
-      ; "static_layouts", Obj.repr text_engine.static_layouts
-      ; "glyph_slots", Obj.repr text_engine.slots
+      ; "static_layout_cache", Obj.repr text_engine.layouts
+      ; "glyph_slots", Obj.repr text_engine.slot_buckets
       ; "metric_layouts", Obj.repr metrics_text_engine.layouts
       ; "icon_sources", Obj.repr Host_icons.svgs
       ; "icon_images", Obj.repr Host_icons.cache
@@ -8220,9 +9122,8 @@ let () =
           [ "store_nodes",`Int (Lui_store.node_count store)
           ; "shallow_snapshots",`Int (Hashtbl.length Native_embed.shallow_cache)
           ; "subtree_snapshots",`Int (Hashtbl.length Native_embed.subtree_cache)
-          ; "caption_layouts",`Int (Host_platform.Text.Cache.length text_engine.layouts)
-          ; "editing_nodes",`Int (Hashtbl.length text_engine.editing_layouts)
-          ; "static_nodes",`Int (Hashtbl.length text_engine.static_layouts)
+          ; "editing_nodes",`Int (Text_engine.Int_tbl.length text_engine.editing_layouts)
+          ; "static_layout_entries",`Int (Host_platform.Text.Cache.length text_engine.layouts)
           ; "page_signals",`Int (Hashtbl.length Subs_state.page_items)
           ; "journal_signals",`Int (Hashtbl.length Subs_state.journal_items)
           ; "property_areas",`Int (Hashtbl.length Properties_state.areas)
@@ -8252,15 +9153,32 @@ let () =
      | Some exn -> raise exn
      | None -> ());
     let t0 = perf_s () in
+    let trigger_mtime = match allocation_path,allocation_trigger with
+      | Some _,Some path ->
+        let mtime =
+          try Some (Unix.stat path).st_mtime
+          with Unix.Unix_error (Unix.ENOENT, _, _) -> None
+        in
+        (match mtime with
+         | Some mtime when mtime <> !allocation_trigger_mtime -> Some mtime
+         | _ -> None)
+      | _ -> None in
     let allocation_requested = match allocation_path,allocation_trigger with
-      | None,_ -> false
-      | Some _,Some path -> not !allocation_done && Sys.file_exists path
-      | Some _,None -> t0 -. allocation_started >= allocation_delay in
-    (match allocation_path with
-     | Some _ when allocation_requested && not !allocation_done && !allocation_profile = None ->
+      | None,_ -> None
+      | Some _,Some _ -> trigger_mtime
+      | Some _,None ->
+        if not !allocation_done && t0 -. allocation_started >= allocation_delay
+        then Some 0. else None in
+    let trigger_stopped = match allocation_trigger with
+      | Some path -> not (Sys.file_exists path)
+      | None -> false in
+    (match allocation_path,allocation_requested with
+     | Some _,Some trigger_mtime when !allocation_profile = None ->
+       allocation_trigger_mtime := trigger_mtime;
+       allocation_done := false;
        start_allocation t0
-     | Some _ when !allocation_profile <> None && not !allocation_done
-         && (not allocation_requested || t0 -. !capture_started >= allocation_duration) ->
+     | Some _,_ when !allocation_profile <> None && not !allocation_done
+         && (trigger_stopped || t0 -. !capture_started >= allocation_duration) ->
        finish_allocation ()
      | _ -> ());
     (match !previous_loop with
@@ -8268,7 +9186,9 @@ let () =
      | None -> ());
     previous_loop := Some t0;
     Lui_shell.pump ();
-    if Host_platform.is_macos then Host_deep_link.pump ();
+    poll_selection_menu ();
+    (* New windows receive --initial-hash on every platform. *)
+    Host_deep_link.pump ();
     poll_network t0;
     if poll_theme t0 then Native_embed.enqueue_system_appearance ~refresh:true (sdl_prefers_dark ());
     if Atomic.exchange capture_close_requested false then request_quit ();
@@ -8286,12 +9206,22 @@ let () =
       Daemon_client.boot_mark "raise end"
     end;
     Host_interaction.advance_frame ui host ~now:(perf_s ())
-      ~reduced_motion:(Native_window.reduced_motion ());
+      ~reduced_motion:(Native_window.reduced_motion () || Pane_driver_host.changing_layout ());
     let events_before = metrics.event_count in
     let keys_before = metrics.key_downs in
     let events_started = perf_s () in
     if drain_fifo_lines () > 0 then last_busy := t0;
     (match Host_webviews.pump webviews (store_of ()) with
+     | [] -> ()
+     | ids ->
+       List.iter (Lui_host.note_paint host) ids;
+       host_req_repaint := true);
+    while not (Queue.is_empty browser_events) do
+      let node, identifier, name, data = Queue.pop browser_events in
+      if Lui_store.mem store node then
+        apply_patches (Native_embed.extension_event node identifier name data)
+    done;
+    (match Host_terminal.pump store ~focused:(Ui.focused ui) with
      | [] -> ()
      | ids ->
        List.iter (Lui_host.note_paint host) ids;
@@ -8310,7 +9240,7 @@ let () =
     end;
     (* A close and the last text commit can arrive in one event batch.
        Only freeze input after all events already received have run. *)
-    if !quit_requested then prepare_quit ();
+    if Option.is_some !close_request then prepare_close ();
     metrics.event_ms <- (perf_s () -. events_started) *. 1000.;
     let had_events = metrics.event_count > events_before || metrics.key_downs > keys_before in
     if had_events then Renderer_metrics.record_phase metrics Events metrics.event_ms;
@@ -8342,8 +9272,8 @@ let () =
              Native_window.presentable (Sdl.get_window_id !win),
              Lui_host.wants_repaint host,perf_s () -. !last_render) []);
         if use_cocoa then
-          Out_channel.with_open_bin (path ^ ".bgra") (fun channel ->
-            output_bytes channel (Native_window.software_read (Sdl.get_window_id !win))))
+          let pixels = Native_window.software_read (Sdl.get_window_id !win) in
+          Platform_native.write_atomic_file (path ^ ".bgra") "scene-" (Bytes.unsafe_to_string pixels))
         (Sys.getenv_opt "LOGSEQ_NATIVE_SCENE_CAPTURE");
       dbg "icons=%d" (Host_icons.count ());
       let rec out depth id =
@@ -8438,14 +9368,14 @@ let () =
      | None -> ());
     metrics.pump_ms <- (perf_s () -. pump_started) *. 1000.;
     if had_mailbox then Renderer_metrics.record_phase metrics Mailbox metrics.pump_ms;
-    if Settings_window.is_child then Settings_window.report_recording ~focused:!window_has_focus;
+    if Settings_window.is_child then Settings_window.report_frame ~focused:!window_has_focus ~frame:!frame;
     Option.iter (fun (update, _) ->
       update ~recording:(!Settings_window.recording || (!window_has_focus && Keyboard_capture.active ())) t0)
       capture_service;
     if !frame < 3 then Daemon_client.boot_mark "pumps drained";
     (* platform_request envelopes the app emitted are serviced here. *)
     let requests_started = perf_s () in
-    Host_requests.drain ();
+    Host_requests.drain !win;
     service_png_export ();
     service_pdf_export ();
     Renderer_metrics.record_phase metrics Requests ((perf_s () -. requests_started) *. 1000.);
@@ -8466,6 +9396,15 @@ let () =
     apply_actions (Ui.tick_toasts ui store
       ~pointer_in_window:(toasts_mounted && Sdl.has_mouse_focus !win)
       ~now_ms:(perf_s () *. 1000.));
+    (match webviews.focused with
+     | Some { browser_token = Some (_, leaf); browser_toolbar = Some toolbar; _ }
+       when Host_platform.is_macos && !window_has_focus && Ui.focused ui = 0
+         && Ui.overlay_top ui = 0 && Ui.open_menu ui = 0 ->
+       (match Host_webviews.toolbar_direction toolbar with
+        | -1 -> ignore (before_page leaf)
+        | 1 -> ignore (focus_address leaf)
+        | _ -> ())
+     | _ -> ());
     (* store_changed's dead-focus cleanup may have cleared Ui.focused
        for a remounted ed-sink with no batch pending to re-arm it *)
     let webview_focused = Host_webviews.has_keyboard_focus webviews in
@@ -8515,9 +9454,18 @@ let () =
        moved. A non-editable focus must not run this every frame. *)
     let fid = if webview_focused then 0 else Ui.focused ui in
     let focused_kind = Lui_store.kind store fid in
-    request_text_input ~host_enabled:(Ui.menu_input_active ui store
-      || (fid <> 0 && text_entry focused_kind));
-    if fid = 0 || not (text_entry focused_kind) then
+    let editable = fid <> 0 && text_entry focused_kind in
+    request_text_input fid ~editable;
+    let terminal =
+      if (native_has_focus || offscreen_test) && Host_terminal.is_terminal store fid
+      then Host_terminal.caret fid (shifted_rect fid)
+      else None in
+    let anchor = Option.map (fun (r, _) -> fid, r, !backing_scale) terminal in
+    if anchor <> !terminal_anchor then begin
+      terminal_anchor := anchor;
+      Option.iter (fun (_, r, _) -> set_ime_rect r) anchor
+    end;
+    if not editable then
       (if !caret_key <> None && Host_platform.is_macos then
          Native_window.set_ime_character_rects (Sdl.get_window_id !win) "" [||];
        caret_key := None)
@@ -8585,14 +9533,22 @@ let () =
     in
     let media_dirty = media_ids <> [] in
     if !pending_startup_fullscreen && !frame < 2 then host_req_repaint := true;
+    if Ui_dom_native.has_pending_paint () then host_req_repaint := true;
     let ordinary_dirty = Ui.want_frame ui host || !host_req_repaint || media_dirty in
     (match input_change with
      | Some id -> Lui_host.note_paint host id; host_req_repaint := true
      | None -> ());
     let caret_blinked =
       let now = perf_s () in
-      let caret_key = Host_requests.editor_caret_key () in
+      let caret_key = match terminal with
+        | Some (r, true) -> Some (`Terminal (fid, r))
+        | Some (_, false) -> None
+        | None -> Option.map (fun key -> `Editor key) (Host_requests.editor_caret_key ()) in
+      let repaint_terminal = function
+        | Some (`Terminal (id, _)) when Lui_store.mem store id -> repaint_node id
+        | _ -> () in
       if caret_key <> !caret_last_key then begin
+        if not !caret_blink_on then repaint_terminal !caret_last_key;
         caret_last_key := caret_key;
         caret_blink_on := true;
         if Option.is_some caret_key then host_req_repaint := true;
@@ -8600,6 +9556,7 @@ let () =
         false
       end else if Option.is_some caret_key && now >= !caret_blink_deadline then begin
         caret_blink_on := not !caret_blink_on;
+        repaint_terminal caret_key;
         host_req_repaint := true;
         caret_blink_deadline := now +. 0.5;
         true
@@ -8629,6 +9586,13 @@ let () =
           end;
           if Host_webviews.count webviews > 0 then host_req_repaint := true;
           lazy_deadline in
+    let a11y_due = ref false in
+    let lazy_deadline = match !resume_a11y with
+      | None -> lazy_deadline
+      | Some deadline when image_now < deadline -> Float.min deadline lazy_deadline
+      | Some _ ->
+          a11y_due := true;
+          lazy_deadline in
     let image_deadline = Host_images.tick images ~now:image_now
       ~visible:(fun id -> can_present && visible_in_viewport id)
       ~on_frame:(fun id -> Lui_host.note_paint host id; image_dirty := true) in
@@ -8647,6 +9611,7 @@ let () =
     let render_at = perf_s () in
     let frame_due = Renderer_metrics.frame_due ~vsync:frame_vsync
       ~deadline:!frame_deadline ~now:render_at in
+    let pane_motion = can_present && Pane_driver_host.active () in
     let present_interaction = Option.is_some metal && can_present
       && render_at -. !last_presentation_input < 0.75 in
     let input_frame_due = dirty && (frame_due || Option.is_some metrics.input_at) in
@@ -8658,7 +9623,7 @@ let () =
     if input_frame_due then begin
       if media_dirty then List.iter (Lui_host.note_paint host) media_ids;
       (* The retained scene already contains the body for a caret-only frame. *)
-      if use_cocoa && !frame > 0 && caret_blinked && not ordinary_dirty
+      if use_cocoa && !frame > 0 && caret_blinked && terminal = None && not ordinary_dirty
          && Option.is_none input_change && not !image_dirty && not continuous_replay
          && not (Ui.want_frame ui host) then begin
         host_req_repaint := false;
@@ -8675,7 +9640,7 @@ let () =
     else if not dirty && (frame_due || retry_input)
         && Host_interaction.can_render ~replay:replay_mode ~visible:can_present
           ~backing:use_cocoa
-        && ((present_interaction && render_at -. !last_render >= !replay_interval) || retry
+        && (pane_motion || (present_interaction && render_at -. !last_render >= !replay_interval) || retry
             || Renderer_metrics.panel_due metrics ~now:(perf_s ()) ~last_render:!last_render)
         && (match metal with Some m -> Lui_metal.ready m | None -> true) then begin
       (* Reuse the retained scene between input updates. A fresh scene
@@ -8683,6 +9648,16 @@ let () =
       last_render := perf_s ();
       ignore (renderer_live.Lui_host.render (Lui_host.scene host));
       if !gl_live_cell then Sdl.gl_swap_window !win
+    end;
+    if !a11y_due && not input_frame_due then begin
+      resume_a11y := None;
+      if !a11y_deferred then begin
+        a11y_deferred := false;
+        a11y_last_focus_state := (Ui.focused ui, Ui.open_menu ui, Ui.overlay_top ui);
+        let a11y_started = perf_s () in
+        sync_accessibility ~layout_current:true;
+        Renderer_metrics.record_phase metrics Accessibility ((perf_s () -. a11y_started) *. 1000.)
+      end
     end;
     Option.iter (fun m ->
       let now = perf_s () in
@@ -8755,11 +9730,12 @@ let () =
          (st.Gc.free_words * 8 / 1048576)
          (st.Gc.top_heap_words * 8 / 1048576)
          (Lui_store.node_count store)
-         (Hashtbl.length text_engine.Text_engine.slots)
+         (Text_engine.slot_count text_engine)
          (Host_platform.Text.Cache.length text_engine.layouts)
-         (Hashtbl.fold (fun _ (_,cache) total -> total + Host_platform.Text.Cache.length cache)
+         (Text_engine.Int_tbl.fold (fun _ entry total ->
+            total + Host_platform.Text.Cache.length entry.Text_engine.cache)
             text_engine.editing_layouts 0)
-         (Hashtbl.length text_engine.editing_layouts)
+         (Text_engine.Int_tbl.length text_engine.editing_layouts)
          (Host_platform.Text.Cache.length metrics_text_engine.layouts)
          (Hashtbl.length metrics_labels)
          (Hashtbl.length Native_embed.shallow_cache)
@@ -8775,14 +9751,33 @@ let () =
      | None -> ()
      | Some control ->
          let previous_frame, last_activity = !test_last_activity in
-         let busy = !frame <> previous_frame || !last_busy >= t0 || dirty || retry
-           || presentation.pending || Atomic.get Bridge.pending_wakeup || not can_present in
+        let busy = !frame <> previous_frame || !last_busy >= t0 || dirty || retry
+          || !a11y_deferred
+          || presentation.pending || Atomic.get Bridge.pending_wakeup || not can_present in
          (* Count quiet time from the end of the work, including paints
             triggered by an expose callback between loop iterations. *)
          if busy then test_last_activity := (!frame, now);
          let idle = !frame > 0 && not busy && now -. last_activity >= 0.05 in
-         Host_test_control.tick control ~now ~run:(run_test_command ~idle));
-    match Renderer_metrics.idle_timeout ~dirty:(dirty || present_interaction) ~now ~last_busy:!last_busy with
+         Host_test_control.tick control ~now ~run:(run_test_command ~idle)
+           ~expire:(function
+             | Host_test_control.Invoke _ -> test_invoke := None
+             | Host_test_control.Rtc _ -> test_rtc := None
+             | _ -> ()));
+    (* Pre-link the code editor plugin once during the first quiet window
+       after boot so scrolling past the first code block never stalls. *)
+    if not !code_editor_warmed && not (dirty || present_interaction || pane_motion)
+       && not !fast_journals && !frame >= 2 && now -. !last_busy >= 0.08 then begin
+      let ready = Native_embed.with_entry_lock (fun () ->
+        Option.exists (fun app ->
+          let model : Model.t = Lui_app.model app in
+          model.phase = Model.Ready && Option.is_some model.repo)
+          !Native_embed.current_app) in
+      if ready then begin
+        code_editor_warmed := true;
+        ignore (Native_code_backend.load ())
+      end
+    end;
+    match Renderer_metrics.idle_timeout ~dirty:(dirty || present_interaction || pane_motion) ~now ~last_busy:!last_busy with
     | Some timeout ->
         (* Trimming shrinks the drawable to 1x1. Keep it full size while
            visible so an idle accessibility action can present its update. *)
@@ -8815,9 +9810,8 @@ let () =
                   ready) then begin
               if not editing then begin
                 Host_platform.Text.Cache.clear text_engine.layouts;
-                Hashtbl.reset text_engine.static_layouts;
-                Hashtbl.reset text_engine.flow_bodies;
-                Hashtbl.reset measure_memo;
+                Text_engine.Int_tbl.reset text_engine.flow_bodies;
+                Text_engine.Int_tbl.reset measure_memo;
                 Lui_layout.discard_mirror (Option.get !layout_engine);
                 Lui_host.invalidate_paint host;
                 idle_paint_trimmed := true
@@ -8844,6 +9838,7 @@ let () =
         let timeout =
           if Host_media.http_video_waiting ~visible:visible_in_viewport then min timeout 50
           else timeout in
+        let timeout = if Host_terminal.active () then min timeout 16 else timeout in
         let timeout = match Text_engine.input_deadline text_engine with
           | None -> timeout
           | Some deadline -> min timeout
@@ -8853,7 +9848,7 @@ let () =
             min timeout (max 1 (int_of_float (ceil ((image_deadline -. now) *. 1000.))))
           else timeout in
         (* A live caret must wake the loop at the next blink deadline. *)
-        let timeout = match Host_requests.editor_caret_key () with
+        let timeout = match !caret_last_key with
           | None -> timeout
           | Some _ -> min timeout
               (max 1 (int_of_float (ceil ((!caret_blink_deadline -. now) *. 1000.)))) in
@@ -8885,6 +9880,7 @@ let () =
     else run_frame ()
   done);
   Native_server_control.shutdown ();
+  Terminal_pane.shutdown ();
   Host_platform.Accessibility.dispose linux_a11y;
   Host_webviews.destroy_all webviews;
   Host_media.close_http_videos ();

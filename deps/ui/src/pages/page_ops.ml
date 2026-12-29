@@ -21,7 +21,8 @@ let register_title_commit ~scope ~editor_id commit =
   Ui_services.dom_subscribe_document_event ~scope ~capture:true "click" (fun ev ->
     if ev.Ui_services.button = 0
        && not (Option.exists (fun target ->
-         Option.is_some (target.Ui_services.closest ("#" ^ editor_id))) ev.target)
+         Option.is_some (target.Ui_services.closest ("#" ^ editor_id))
+         || Option.is_some (target.Ui_services.closest "[data-editor-popup-ref]")) ev.target)
     then ignore (commit ()));
   Ui_services.dom_subscribe_document_event ~scope ~capture:true "ls:webview-press"
     (fun _ -> ignore (commit ()))
@@ -156,9 +157,8 @@ let update_default_home_config update cfg =
 
 let replace_home_page home new_title =
   List.map
-    (fun ((key, value) as entry) ->
+    (fun ((key, _) as entry) ->
       if key = Wire.kw "page" then key, Wire.String new_title
-      else if key = Wire.kw "sidebar" then key, value
       else entry)
     home
 

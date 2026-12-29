@@ -195,8 +195,10 @@ val on_window_close :
 val on_edit_exit : (scope:string -> string -> unit) -> unit
 val notify_edit_exit : scope:string -> string -> unit
 val caret_changed : (string -> unit) ref
+val edit_markup_changed : (string -> unit) ref
 val premeasured_model : Edit_model.t option ref
 val scroll_key_into_view : (string -> unit) ref
+val before_row_move : (scope:string -> string -> unit) ref
 val defer_init : (t -> t) -> unit
 val ensure : Lui_ui.ui_context -> unit
 type collapse_view = {
@@ -245,14 +247,18 @@ val selected : unit -> String_set.t
 val selection_scope : unit -> string
 val interaction_scope : unit -> string
 val is_selected : String_set.elt -> bool
+val pane_scope_prefix : string
+val is_pane_scope : string -> bool
+val focused_pane_scope : (unit -> string option) ref
+val row_id : scope:string -> string -> string
 val add_selection_row :
   String_set.t * (string * string) Hosts.t -> string * (string * string) ->
   String_set.t * (string * string) Hosts.t
 val is_selected_in_view :
-  scope:'a -> String_set.elt -> 'b * String_set.t -> bool
+  scope:string -> string -> string * String_set.t -> bool
 val is_collapsed : String_set.elt -> bool
 val is_expanded : String_set.elt -> bool
-type block_source_kind = Outliner | Field_editor
+type block_source_kind = Outliner | Journal_list | Field_editor
 type block_source = {
   source_scope : string;
   source_kind : block_source_kind;
@@ -285,6 +291,8 @@ val is_collapsed_in : ?scope:string -> String_set.elt -> bool
 val collapsed_ui_transform : scope:string -> string -> bool -> t -> t
 val expand_occurrence_transform : scope:string -> string -> t -> t
 val set_collapsed : ?scope:string -> string -> bool -> unit
+val becoming_pane : unit -> bool
+val copy_collapse : from:string -> into:string -> unit
 val clear_collapse_scope : ?descendants:bool -> scope:string -> unit -> unit
 val expand_root : scope:string -> string -> unit
 val effective_collapsed_in_view :
@@ -321,6 +329,7 @@ val register_block_source :
 val is_page_scope : string -> bool
 val journals_in_scope : string -> Model.page list option
 val builtin_blocks_in_scope : string -> Model.block list option
+val shows_journals : unit -> bool
 val blocks_in_scope : string -> Model.block list
 val outliner_blocks_in_scope : string -> Model.block list option
 val project_outline : String.t option -> Model.block list -> Model.block list
@@ -334,12 +343,17 @@ val embedded_occurrence_scope :
 val original_uuid_in_scope : scope:string -> String.t -> String.t
 val local_asset_file : string -> Model.block -> string option
 val find : String.t -> Model.block option
+val is_source_block : Model.block -> bool
+val bind_edit_markup : Signal.scope -> 'a Signal.signal -> unit
 type occurrence_registry = {
   source : editing option Signal.signal;
   listeners : (string, (unit -> unit) list) Hashtbl.t;
   subscription : Signal.subscription;
 }
 val set_standalone_editor : (string * string) option -> unit
+val preview_tag : repo:string -> uuid:string -> id:int -> title:string -> unit -> unit
+val pending_tags_for : string -> (int * string) list
+val pending_tags_signal : Lui_ui.ui_context -> string -> (int * string) list Signal.signal
 val editing_occurrence :
   Lui_ui.ui_context -> scope:string -> string -> bool Signal.signal
 val mirror_occurrence :

@@ -34,6 +34,14 @@ globalThis.runEditorBrowserTests = async function (filter = '') {
     for (let i = lo; i < hi; i++) key('ArrowRight', {shiftKey: true});
     await pause(20);
   };
+  const openBeside = uuid => {
+    const link = document.createElement('a');
+    link.className = 'page-ref';
+    link.dataset.uuid = uuid;
+    document.body.append(link);
+    link.dispatchEvent(new MouseEvent('click', {shiftKey: true, bubbles: true, cancelable: true}));
+    link.remove();
+  };
   const fixture = async (titles, child = false) => {
     key('Escape');
     await pause(50);
@@ -275,7 +283,7 @@ globalThis.runEditorBrowserTests = async function (filter = '') {
       assert(!saved[':logseq.property.node/display-type'], {saved});
     }
   });
-  await test('Regression: Hide from node applies to direct sidebar blocks', async () => {
+  await test('Regression: Hide from node applies to blocks opened in a pane', async () => {
     const {blocks} = await fixture(['x', 'y']);
     key('Escape');
     const tag = await logseq.api.get_tag('logseq.class/Math-block');
@@ -284,8 +292,8 @@ globalThis.runEditorBrowserTests = async function (filter = '') {
       for (const [i, block] of blocks.entries()) {
         if (i) await logseq.api.upsert_block_property(tag.uuid, hidden, false, {});
         await logseq.api.add_block_tag(block.uuid, tag.uuid);
-        await logseq.api.open_in_right_sidebar(block.uuid);
-        const row = () => document.querySelector('#right-sidebar #ls-block-' + block.uuid);
+        openBeside(block.uuid);
+        const row = () => document.querySelector('.ls-pane[data-active="true"] #ls-block-' + block.uuid);
         await wait(() => row()?.querySelector('[data-node-type="math"]'));
         const chip = row().querySelector('.block-tag[data-tag-uuid="' + tag.uuid + '"]');
         assert(!!chip === (i === 1), {i, chip: chip?.textContent});
@@ -1210,6 +1218,101 @@ globalThis.runEditorBrowserTests = async function (filter = '') {
       + ' :embed-block? true :blocks [{:block/uuid #uuid "' + uuid + '"}]}');
     input().dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
   };
+  await test('Property menu keeps the name inline and reveals clipped text on hover', async () => {
+    const name = 'ProjectDeliveryScheduleAndOwnership' + crypto.randomUUID().replaceAll('-', '');
+    const {blocks} = await fixture(['Release notes']);
+    key('Escape');
+    await logseq.api.upsert_property(name, {type: 'number'});
+    await logseq.api.upsert_block_property(blocks[0].uuid, name, 12, {});
+    const trigger = () => document.querySelector('#ls-block-' + blocks[0].uuid + ' .property-k');
+    await wait(trigger);
+    trigger().click();
+    const field = () => [...document.querySelectorAll('.ls-property-dropdown .lui-text')]
+      .find(el => el.textContent === name);
+    await wait(field);
+    const value = field();
+    const item = value.closest('[role="menuitem"]');
+    const label = item.querySelector('.lui-text');
+    try {
+      await wait(() => value.scrollWidth > value.clientWidth);
+      const a = label.getBoundingClientRect(), b = value.getBoundingClientRect();
+      assert(a.right <= b.left && Math.abs(a.top + a.height / 2 - b.top - b.height / 2) < 1
+        && getComputedStyle(value).textOverflow === 'ellipsis', {a, b});
+      item.dispatchEvent(new PointerEvent('pointerenter', {pointerType: 'mouse'}));
+      value.dispatchEvent(new PointerEvent('pointerenter', {pointerType: 'mouse'}));
+      const tip = () => document.querySelector('.lui-tooltip[data-open]');
+      await wait(() => tip()?.textContent === name && tip().clientWidth > 0);
+      assert(tip().scrollWidth <= tip().clientWidth && document.querySelector('[data-property-menu-part="nested"]'),
+        {width: tip().clientWidth, contentWidth: tip().scrollWidth});
+    } finally {
+      value.dispatchEvent(new PointerEvent('pointerleave', {pointerType: 'mouse'}));
+      item.dispatchEvent(new PointerEvent('pointerleave', {pointerType: 'mouse'}));
+      await pause(350);
+      key('Escape');
+    }
+  });
+  const blockMenu = () => document.getElementById('block-context-menu');
+  const menuKey = (key, options = {}) => document.activeElement.dispatchEvent(
+    new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true, ...options}));
+  await test('Alt+Enter keeps the normal block split without opening a menu', async () => {
+    const {page} = await fixture(['firstsecond']);
+    await select(5, 5);
+    key('Enter', {altKey: true});
+    await wait(() => text() === 'second');
+    await wait(async () => (await logseq.api.get_page_blocks_tree(page.uuid)).length === 2);
+    const rows = await logseq.api.get_page_blocks_tree(page.uuid);
+    assert(!blockMenu() && rows[0].content === 'first' && rows[1].content === 'second', {rows});
+  });
+  await test('Keyboard context menu ignores held Enter until a fresh press', async () => {
+    await fixture(['keep this text']);
+    await select(0, 4);
+    key('F10', {shiftKey: true});
+    await wait(() => blockMenu()?.contains(document.activeElement));
+    menuKey('Enter', {repeat: true});
+    await pause(50);
+    assert(blockMenu()?.contains(document.activeElement) && text() === 'keep this text', {text: text()});
+    menuKey('Enter', {altKey: true});
+    await wait(() => !blockMenu() && text() === ' this text');
+  });
+  await test('Keyboard context menu keeps the block selection on dismissal', async () => {
+    await fixture(['first', 'second']);
+    key('Escape');
+    await wait(() => !input());
+    key('ArrowDown', {shiftKey: true});
+    const selected = () => [...document.querySelectorAll('.ls-block.selected')].map(el => el.id);
+    await wait(() => selected().length === 2);
+    const original = selected();
+    for (const [name, shiftKey] of [['Tab', false], ['Tab', true], ['Escape', false]]) {
+      key('m');
+      await wait(() => blockMenu()?.contains(document.activeElement));
+      menuKey(name, {shiftKey});
+      await wait(() => !blockMenu());
+      assert(JSON.stringify(selected()) === JSON.stringify(original), {name, shiftKey, selected: selected()});
+    }
+  });
+  await test('Keyboard context menu anchors to the selected embed beside its source', async () => {
+    const {blocks: [source, host]} = await fixture(['source', 'host']);
+    document.getElementById('block-content-' + host.uuid).click();
+    await wait(() => text() === 'host');
+    key('End');
+    await pasteEmbed(source.uuid);
+    const row = () => document.querySelector('.embed-block.ls-block');
+    await wait(row);
+    row().querySelector('.block-content').click();
+    await wait(() => row().contains(input()));
+    key('Escape');
+    await wait(() => !input() && row().classList.contains('selected'));
+    key('m');
+    await wait(blockMenu);
+    await pause(200);
+    const bounds = blockMenu().getBoundingClientRect();
+    const anchor = row().getBoundingClientRect();
+    const beside = Math.abs(bounds.y + bounds.height / 2 - (anchor.y + anchor.height / 2)) < 2;
+    assert(beside || Math.abs(bounds.top - anchor.bottom) < 2 || Math.abs(bounds.bottom - anchor.top) < 2,
+      {bounds, anchor});
+    menuKey('Escape');
+    await wait(() => !blockMenu());
+  });
   await test('Node embed: Markdown bullets link only bracketed UUIDs', async () => {
     const {page, blocks: [, literal, target]} = await fixture(['host', 'literal', 'target']);
     key('End');
@@ -1503,17 +1606,60 @@ globalThis.runEditorBrowserTests = async function (filter = '') {
     assert(reopened.getValue() === source, {phase: 'reopen', value: reopened.getValue()});
     escape(reopened); await pause(450);
   });
-  await test('Review follow-up: math source preserves whitespace and literal references', async () => {
-    const {blocks} = await fixture(['']);
-    document.dispatchEvent(new CustomEvent('ls:editor-command', {detail: {command: 'math-block', block: blocks[0].uuid, from: 0, to: 0}}));
+  const editMathBlock = async () => {
+    const {blocks: [block]} = await fixture(['']);
+    document.dispatchEvent(new CustomEvent('ls:editor-command', {detail: {command: 'math-block', block: block.uuid, from: 0, to: 0}}));
     await wait(() => surface()?.closest('[data-node-type="math"]') && document.activeElement === input());
-    const source = '  #literal [[not a page]]\n';
+    return block;
+  };
+  await test('Math keeps fullwidth brackets literal during selection and composition', async () => {
+    const block = await editMathBlock();
+    insert('x');
+    key('ArrowLeft', {shiftKey: true});
+    insert('【');
+    assert(text() === '【', {phase: 'replace selection', value: text()});
+    composition('start'); composition('update', '【'); composition('end', '【');
+    await wait(async () => (await logseq.api.get_block(block.uuid)).content === '【【');
+    assert(text() === '【【' && !document.querySelector('[role=dialog]'), {value: text()});
+    key('Escape');
+  });
+  await test('Review follow-up: math source preserves whitespace and literal references', async () => {
+    const block = await editMathBlock();
+    const source = '# a [[not a page]] 中😀\n  #literal [[second ref]]\n';
     insert(source);
-    await wait(async () => (await logseq.api.get_block(blocks[0].uuid)).content === source);
-    const saved = await logseq.api.get_block(blocks[0].uuid);
+    await wait(async () => (await logseq.api.get_block(block.uuid)).content === source);
+    const saved = await logseq.api.get_block(block.uuid);
     assert(saved.content === source, {phase: 'autosave', saved, value: text()});
-    key('Escape'); await pause(450);
-    assert((await logseq.api.get_block(blocks[0].uuid)).content === source, {phase: 'exit'});
+    assert(text() === source, {phase: 'raw source rendering', value: text()});
+    assert(!surface().querySelector('.ed-page-ref, .ed-tag-ref, .ed-block-ref'),
+      {phase: 'reference chrome', html: surface().innerHTML.slice(0, 500)});
+    assert(!surface().classList.contains('uniline-block') && !surface().classList.contains('h1'),
+      {phase: 'heading chrome', className: surface().className});
+    insert('/');
+    await pause(100);
+    assert(!document.querySelector('[role=dialog]'), {phase: 'slash autocomplete'});
+    key('Backspace');
+    await wait(async () => (await logseq.api.get_block(block.uuid)).content === source);
+    key('Escape');
+    await wait(() => {
+      const rendered = document.querySelector('#block-content-' + block.uuid + ' .latex');
+      return rendered && !rendered.querySelector('.opacity-0');
+    });
+    const rendered = document.querySelector('#block-content-' + block.uuid + ' .latex');
+    assert(!rendered.querySelector('.katex-error'),
+      {phase: 'invalid math fallback', html: rendered.innerHTML.slice(0, 500)});
+    assert(rendered.textContent === source,
+      {phase: 'invalid math raw source', text: rendered.textContent, source});
+    const blockEl = document.querySelector('.ls-block[data-blockid="' + block.uuid + '"]');
+    const bulletRect = blockEl.querySelector('.bullet-link-wrap').getBoundingClientRect();
+    const firstLine = document.createRange();
+    firstLine.setStart(rendered.firstChild, 0);
+    firstLine.setEnd(rendered.firstChild, Math.min(2, rendered.firstChild.textContent.length));
+    const firstLineRect = firstLine.getBoundingClientRect();
+    const bulletCenter = bulletRect.y + bulletRect.height / 2;
+    assert(bulletCenter >= firstLineRect.y && bulletCenter <= firstLineRect.y + firstLineRect.height,
+      {phase: 'invalid math bullet alignment', bulletCenter, firstLine: {y: firstLineRect.y, height: firstLineRect.height}});
+    assert((await logseq.api.get_block(block.uuid)).content === source, {phase: 'exit'});
   });
   await test('Review follow-up: search input owns copy and cut with block selection', async () => {
     const {blocks} = await fixture(['must remain']); key('Escape'); await pause(100);
@@ -1569,14 +1715,15 @@ globalThis.runEditorBrowserTests = async function (filter = '') {
       if (held && !released) Reflect.apply(original, held.worker, [held.message, ...held.rest]);
     }
   });
-  await test('Review follow-up: Enter reopens the selected sidebar occurrence', async () => {
+  await test('Review follow-up: Enter reopens the selected pane occurrence', async () => {
     const {page, blocks} = await fixture(['shared occurrence']); key('Escape'); await pause(100);
-    await logseq.api.open_in_right_sidebar(page.uuid);
-    const selector = '[data-cid="sidebar"] #block-content-' + blocks[0].uuid;
+    openBeside(page.uuid);
+    const selector = '[data-cid^="pane-"] #block-content-' + blocks[0].uuid;
+    const inPane = () => input()?.closest('[data-cid]')?.dataset.cid.startsWith('pane-');
     await wait(() => document.querySelector(selector));
-    document.querySelector(selector).click(); await wait(() => input()?.closest('[data-cid]')?.dataset.cid === 'sidebar');
+    document.querySelector(selector).click(); await wait(inPane);
     key('Escape'); await pause(100); key('Enter'); await pause(300);
-    assert(input()?.closest('[data-cid]')?.dataset.cid === 'sidebar', {scope: input()?.closest('[data-cid]')?.dataset.cid});
+    assert(inPane(), {scope: input()?.closest('[data-cid]')?.dataset.cid});
   });
   await test('Review follow-up: vertical navigation does bounded fragment discovery', async () => {
     await fixture([Array.from({length: 500}, (_, i) => 'Line ' + i + ' **bold** and `code` https://example.com').join('\n')]);
@@ -1660,13 +1807,13 @@ globalThis.runEditorBrowserTests = async function (filter = '') {
     const titles = (await logseq.api.get_page_blocks_tree(page.uuid)).map(b => b.content);
     assert(titles.join('|') === 'internal original|external replacement', {titles});
   });
-  await test('Review: sidebar navigation and selection stay in their tree', async () => {
+  await test('Review: pane navigation and selection stay in their tree', async () => {
     await fixture(['main block']); key('Escape'); await pause(100);
-    const name = 'Sidebar review ' + crypto.randomUUID();
+    const name = 'Pane review ' + crypto.randomUUID();
     const page = await logseq.api.create_page(name, {}, {});
-    const first = await logseq.api.append_block_in_page(name, 'sidebar first', {});
-    const second = await logseq.api.append_block_in_page(name, 'sidebar second', {});
-    await logseq.api.open_in_right_sidebar(page.uuid);
+    const first = await logseq.api.append_block_in_page(name, 'pane first', {});
+    const second = await logseq.api.append_block_in_page(name, 'pane second', {});
+    openBeside(page.uuid);
     await wait(() => document.getElementById('block-content-' + first.uuid));
     const content = document.getElementById('block-content-' + first.uuid);
     content.scrollIntoView(); content.click(); await wait(() => input()?.id.endsWith(first.uuid));
@@ -1677,7 +1824,7 @@ globalThis.runEditorBrowserTests = async function (filter = '') {
     key('Escape'); await pause(100);
     const copied = new DataTransfer();
     document.body.dispatchEvent(new ClipboardEvent('copy', {clipboardData: copied, bubbles: true, cancelable: true}));
-    assert(copied.getData('text/plain') === '- sidebar first\n', {copied: copied.getData('text/plain')});
+    assert(copied.getData('text/plain') === '- pane first\n', {copied: copied.getData('text/plain')});
   });
   await test('Review: navigation resets selection to the current page tree', async () => {
     const {blocks} = await fixture(['old zoom']); key('Escape'); await pause(100);
