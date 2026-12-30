@@ -17,7 +17,7 @@ external cpu_presenter_resize : int -> int -> int -> string option
   = "logseq_native_cpu_presenter_resize"
 external cpu_presenter_update : int -> int * int * int * int -> bytes -> int -> string option
   = "logseq_native_cpu_presenter_update"
-external cpu_presenter_present : int -> unit = "logseq_native_cpu_presenter_present"
+external cpu_presenter_present : int -> int * int -> unit = "logseq_native_cpu_presenter_present"
 external set_metal_layer_style : int -> float -> int * int * int * int -> unit
   = "logseq_native_set_metal_layer_style"
 external memory_usage : unit -> int * int * int = "logseq_native_memory_usage"
@@ -56,3 +56,6 @@ external software_dispose : int -> unit = "logseq_native_software_dispose"
 val mods_of_keymod : int -> Input.mods
 external set_drag_regions : int -> float array -> unit = "logseq_native_drag_regions"
 val current_modifiers : input_state -> Input.mods
+
+val selection_items : editing:bool -> label:(string -> string) -> (int * string) list
+val selection_action : int -> copy:(unit -> unit) -> select_all:(unit -> unit) -> clipboard:([ `Cut | `Paste ] -> unit) -> unit

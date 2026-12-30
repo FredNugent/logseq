@@ -20,8 +20,6 @@ type 'a capability =
 type host =
   { (* write text to the system clipboard *)
     clipboard_write : string -> unit
-  ; (* dispatch ls:open-right-sidebar with {uuid} *)
-    open_right_sidebar : string -> unit
   ; (* open the host file picker for asset upload *)
     pick_files : unit -> unit
   ; (* reveal a local asset file in the host file manager *)
@@ -207,13 +205,10 @@ let run ~scope ~command ~block ~value ~occurrence_id ~occurrence_type : outcome 
       | Some uuid -> (
           let targets = target_uuids ~scope uuid in
           match command with
-          | "open-in-sidebar" ->
-              h.open_right_sidebar uuid;
-              Handled
           | "copy-ref" ->
               h.clipboard_write
                 (String.concat "\n"
-                   (List.map (fun target -> "((" ^ target ^ "))") targets));
+                   (List.map (fun target -> "[[" ^ target ^ "]]") targets));
               Handled
           | "copy-block-url" ->
               Page_ops.copy_url ~block:true (Some uuid);
@@ -389,7 +384,7 @@ let run ~scope ~command ~block ~value ~occurrence_id ~occurrence_type : outcome 
                 else targets
               in
               Export_state.arm_blocks uuids;
-              Sidebar_state.open_dialog "export-page";
+              Ui_services.dom_open_dialog "export-page";
               Handled
           | "cycle-todo" ->
               cycle_todos targets;

@@ -146,7 +146,10 @@ For an uninstalled local SDK, use
 It builds the SDK into its isolated Dune install tree without repinning the
 active opam switch. Build metadata records the application revision and whether its checkout is dirty,
 plus the SDK revision and checkout state when a local SDK is supplied. Generated packages live in `deps/ui/_build/native-experimental`.
-The macOS builder embeds SDL3 directly in `Contents/Frameworks`, checks that
+The macOS builder links the main and Quick Add launchers to a single
+`Contents/Frameworks/libLogseqNative.dylib`. Both load fonts from
+`Contents/Resources/fonts`. Only standalone builds embed the font payload.
+The builder embeds SDL3 directly in `Contents/Frameworks`, checks that
 no SDL2 or development-machine dependencies remain, and signs the bundle.
 End users do not need to install SDL3. Credential requests use the macOS Keychain and the
 Windows Credential Manager. Linux loads libsecret at runtime and uses the Secret Service
@@ -286,7 +289,10 @@ the running user with mode 0700. Use canonical paths and disposable data.
 The host binds a mode-0600 Unix socket named `control.sock` in the test
 directory. Startup fails if a socket already occupies that path.
 Child windows use the same isolated profile. The socket belongs to the
-host process started with the opt-in.
+host process started with the opt-in. The main host's `state` response
+reports the detached Settings child as `settingsWindow` with `open`,
+`presented`, `pid` and `repo` fields, because that window is a separate
+process and does not appear in the main window's semantic tree.
 
 After building the host and worker, run this from the repository root in
 an X11 session. For a private display, run the shell under
@@ -344,8 +350,8 @@ carries `"v":1` and `"op"`. Replies are
 
 | Operation | Request fields | Result |
 | --- | --- | --- |
-| `tree` | Optional `target` and `visible` boolean | `frame` and `nodes` in retained preorder. Nodes report `id`, `parent`, `kind`, `identifier`, `label`, `text`, `parentBlockUuid`, `cmdkItemKey`, `focused`, and `rect`. |
-| `state` | None | `frame`, `phase`, `repo`, `route` path, current `page`, loaded `journals`, `rightSidebarOpen`, selected block UUIDs in `selected`, `editing`, and RTC sync state when the worker has broadcast it. Pages carry `uuid`, `title` and recursive `blocks`. Blocks carry `uuid`, `title` and `children`. RTC state carries `localTx`, `remoteTx`, `pendingLocal`, `pendingServer`, and `pendingAsset`. |
+| `tree` | Optional `target` and `visible` boolean | `frame` and `nodes` in retained preorder. Nodes report `id`, `parent`, `kind`, `identifier`, `label`, `text`, `transition`, `parentBlockUuid`, `cmdkItemKey`, `focused`, and `rect`. |
+| `state` | None | `frame`, `phase`, `repo`, `route` path, current `page`, loaded `journals`, selected block UUIDs in `selected`, `editing`, and RTC sync state when the worker has broadcast it. Pages carry `uuid`, `title` and recursive `blocks`. Blocks carry `uuid`, `title` and `children`. RTC state carries `localTx`, `remoteTx`, `pendingLocal`, `pendingServer`, and `pendingAsset`. |
 | `navigate` | `path` such as `#/graphs` | `frame` at enqueue. This test-only navigation shortcut updates the same in-memory hash route used by product navigation. |
 | `click`, `activate` | `target` | `frame` at enqueue. Both send a primary click at the visible center of a unique node in the current hit path. |
 | `type` | `text` with committed UTF-8 text | `frame` at enqueue. |
