@@ -43,6 +43,10 @@ test('selected files export under their titles from the Asset page and a tag pag
     const { uuid } = await query('[:find ?u . :in $ ?ident :where [?e :db/ident ?ident] [?e :block/uuid ?u]]', kw(ident));
     await send('navigate', { path: '#/page/' + uuid });
     await waitFor('the page of ' + ident, 8000, async () => (await send('state')).page?.uuid === uuid);
+    // The first visit saves a default view, which clears earlier ticks.
+    await waitFor('the saved view of ' + ident, 8000, async () =>
+      (await nodes()).some(node => node.identifier?.startsWith('view-tab-')));
+    await send('wait');
   };
   const exportReports = async () => {
     for (const id of reports) await click({ identifier: id + '-checkbox' });
