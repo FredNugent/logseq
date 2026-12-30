@@ -43,6 +43,10 @@ test('selected files export under their titles from the Asset page and a tag pag
     const { uuid } = await query('[:find ?u . :in $ ?ident :where [?e :db/ident ?ident] [?e :block/uuid ?u]]', kw(ident));
     await send('navigate', { path: '#/page/' + uuid });
     await waitFor('the page of ' + ident, 8000, async () => (await send('state')).page?.uuid === uuid);
+    // The first visit saves a default view, which clears earlier ticks.
+    await waitFor('the saved view of ' + ident, 8000, async () =>
+      (await nodes()).some(node => node.identifier?.startsWith('view-tab-')));
+    await send('wait');
   };
   const exportReports = async () => {
     for (const id of reports) await click({ identifier: id + '-checkbox' });
@@ -51,22 +55,7 @@ test('selected files export under their titles from the Asset page and a tag pag
 
   await open('logseq.class/Asset');
   await exportReports();
-  const report = async stage => {
-    const seen = (await send('tree', { visible: true })).nodes
-      .map(node => [node.kind, node.identifier, node.label, node.text, node.value, node.checked, node.selected]
-        .filter(value => value !== undefined && value !== '').join('|'))
-      .filter(line => /checkbox|Export|export|selected|file|Report|toast/i.test(line));
-    console.log(`export ${stage}: files=${JSON.stringify(exported())} nodes=${JSON.stringify(seen.slice(0, 60))}`);
-  };
-  try {
-    await waitFor('the exported files', 8000, () => exported().length === 2);
-  } catch (error) {
-    await report('after the first click');
-    await click({ kind: 'button', label: 'Export files' });
-    await new Promise(done => setTimeout(done, 3000));
-    await report('after a second click');
-    throw error;
-  }
+  await waitFor('the exported files', 8000, () => exported().length === 2);
   assert.deepEqual(exported(), ['Report (2).txt', 'Report.txt']);
   assert.deepEqual(exported().map(name => readFileSync(join(dir, name), 'utf8')).sort(), ['first', 'second']);
   await waitFor('the selection to clear', 8000, async () =>

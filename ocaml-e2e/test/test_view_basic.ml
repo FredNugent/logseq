@@ -1334,6 +1334,8 @@ let () =
       let* _ = upload_asset_file env "Not selected" "txt" "text/plain" "other" in
       let* () = Util.double_esc env in
       let* _ = goto_asset_tag_page env in
+      (* The first visit saves a default view, which clears earlier ticks. *)
+      let* _ = E2e_assert.is_visible env ".ls-view-tab[aria-pressed=true]" in
       let choose title =
         let row = has_text env title ".ls-view-body .ls-table-row" in
         let* () = Playwright.hover row in
