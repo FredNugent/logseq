@@ -51,7 +51,22 @@ test('selected files export under their titles from the Asset page and a tag pag
 
   await open('logseq.class/Asset');
   await exportReports();
-  await waitFor('the exported files', 8000, () => exported().length === 2);
+  const report = async stage => {
+    const seen = (await send('tree', { visible: true })).nodes
+      .map(node => [node.kind, node.identifier, node.label, node.text, node.value, node.checked, node.selected]
+        .filter(value => value !== undefined && value !== '').join('|'))
+      .filter(line => /checkbox|Export|export|selected|file|Report|toast/i.test(line));
+    console.log(`export ${stage}: files=${JSON.stringify(exported())} nodes=${JSON.stringify(seen.slice(0, 60))}`);
+  };
+  try {
+    await waitFor('the exported files', 8000, () => exported().length === 2);
+  } catch (error) {
+    await report('after the first click');
+    await click({ kind: 'button', label: 'Export files' });
+    await new Promise(done => setTimeout(done, 3000));
+    await report('after a second click');
+    throw error;
+  }
   assert.deepEqual(exported(), ['Report (2).txt', 'Report.txt']);
   assert.deepEqual(exported().map(name => readFileSync(join(dir, name), 'utf8')).sort(), ['first', 'second']);
   await waitFor('the selection to clear', 8000, async () =>
