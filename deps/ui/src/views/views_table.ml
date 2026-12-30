@@ -1697,8 +1697,11 @@ let selection_may_have_files (s : V.vstate) =
     V.table_row_selected s uuid && Asset_export_plan.row_files block <> [])
     (Hashtbl.to_seq s.V.blocks)
 
-let export_selected_files inst s current =
+let export_selected_files inst s _ =
   let open Promise_ext in
+  (* A refresh may arrive while the folder dialog is open. Only a changed
+     selection keeps its ticks after the export. *)
+  let epoch = (V.get inst).V.table_selection_epoch in
   let files = Asset_export_plan.files
       (List.map (Hashtbl.find s.V.blocks) (selected_row_uuids s)) in
   if files = [] then Toast.warning (I.t "asset/export-no-files")
@@ -1710,7 +1713,8 @@ let export_selected_files inst s current =
        | Asset_export.Saved { saved; missing } ->
            if missing = 0 then Toast.success (I.exported_files saved)
            else Toast.warning (I.exported_files_missing ~saved ~missing);
-           if current () then V.update inst V.table_clear_selection);
+           if (V.get inst).V.table_selection_epoch = epoch then
+             V.update inst V.table_clear_selection);
       Js.Promise.resolve ()) |> Js.Promise.catch (fun error ->
         Ui_services.log_error ("Asset export failed", error);
         Toast.error (I.t "asset/export-files-failed");
